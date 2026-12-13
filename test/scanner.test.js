@@ -384,7 +384,7 @@ test('task interceptor kills running malicious tasks via execution.terminate() a
 });
 
 test('quarantine moves payload out of .vscode, writes metadata.json, and renders in the side pane', async () => {
-    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devguard-scan-'));
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'devguard-'));
     try {
         const vscodeDir = path.join(tmpRoot, 'workspace', '.vscode');
         const storageDir = path.join(tmpRoot, 'storage');

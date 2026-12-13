@@ -1,5 +1,5 @@
 /**
- * Tests for the headless `devguard-scan` CLI (`bin/devguard-scan.js`).
+ * Tests for the headless `devguard` CLI (`bin/devguard.js`).
  *
  * Covers the contract: text output, `--json` shape, and exit codes.
  * The detection rules themselves are covered by `scanner.test.js`.
@@ -11,7 +11,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const ROOT = path.join(__dirname, '..');
-const CLI = path.join(ROOT, 'bin', 'devguard-scan.js');
+const CLI = path.join(ROOT, 'bin', 'devguard.js');
 const SHAPE = path.join(ROOT, 'test-fixtures', 'graphtage-shape');
 const CLEAN = path.join(ROOT, 'test-fixtures', 'clean-workspace');
 
@@ -57,5 +57,5 @@ test('a missing path exits 2', () => {
 test('no arguments exits 2 with usage', () => {
     const result = run([]);
     assert.equal(result.status, 2);
-    assert.match(result.stderr, /Usage: devguard-scan/);
+    assert.match(result.stderr, /Usage: devguard </);
 });

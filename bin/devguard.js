@@ -2,14 +2,14 @@
 'use strict';
 
 /**
- * Headless entry point for the workspace rules (`bin/devguard-scan.js`).
+ * Headless entry point for the workspace rules (`bin/devguard.js`).
  *
  * Why this file exists:
  *   `scanner/workspace.js` is a pure module with no `vscode` import, so the
  *   checks that protect the editor can also run in CI or a git hook.
  *   This CLI only calls the existing scanner. It adds no detection logic.
  *
- * Usage: devguard-scan <path...> [--json]
+ * Usage: devguard <path...> [--json]
  * Exit codes: 0 clean, 1 any critical/high finding, 2 usage error.
  */
 
@@ -17,13 +17,13 @@ const fs = require('fs');
 const path = require('path');
 const { scanWorkspaceFolder } = require('../scanner/workspace');
 
-const USAGE = 'Usage: devguard-scan <path...> [--json]';
+const USAGE = 'Usage: devguard <path...> [--json]';
 const SEVERITY_RANK = { critical: 4, high: 3, medium: 2, low: 1 };
 const SEVERITIES = ['critical', 'high', 'medium', 'low'];
 
 /** Prints a usage error and exits 2 (never returns). */
 function usageError(message) {
-    process.stderr.write(`devguard-scan: ${message}\n${USAGE}\n`);
+    process.stderr.write(`devguard: ${message}\n${USAGE}\n`);
     process.exit(2);
 }
 

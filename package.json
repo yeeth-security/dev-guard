@@ -28,7 +28,7 @@
     },
     "main": "./extension.js",
     "bin": {
-        "devguard-scan": "bin/devguard-scan.js"
+        "devguard": "bin/devguard.js"
     },
     "contributes": {
         "commands": [
