@@ -323,16 +323,6 @@ function activate(context) {
                 }
             });
         },
-        // The pane allowlisted and reinstalled a wrongly removed extension.
-        // It is live again, so the pending-reload counter and reminder no
-        // longer describe this session.
-        onRestoreExtension: id => {
-            const key = String(id || '').toLowerCase();
-            removedThisSession.delete(key);
-            if (pendingReloadNotice && String(pendingReloadNotice.extensionId || '').toLowerCase() === key) {
-                pendingReloadNotice = null;
-            }
-        },
         onAllowFile: async sha256 => {
             const target = latestFileThreats.find(f => f.sha256 === sha256);
             const name = (target && (target.displayPath || target.fileName)) || '';
@@ -607,25 +597,34 @@ function resolveRegistry(context) {
  * Reads only cached values, so it is safe to call on every render.
  */
 /**
- * Extension IDs DevGuard removed during THIS extension-host session.
+ * Extensions DevGuard removed during THIS extension-host session, keyed by
+ * lowercase id. `version` is the installed version at removal, so the reload
+ * notice can name the version to install after the user adds the id to the
+ * allowlist. The same version is written on the audit event.
  * An uninstalled extension's code stays loaded until the window reloads, so
  * these are "pending reload". Deliberately in memory, not globalState: a
- * reload restarts the host, which empties the set — exactly when the threat
+ * reload restarts the host, which empties the map — exactly when the threat
  * is actually gone. (We cannot use `vscode.extensions.all` for this: VS Code
  * drops an uninstalled extension from that list right away, even though it
  * is still running.)
  */
-const removedThisSession = new Set();
+const removedThisSession = new Map();
 // The last auto-removal, so a later scan can show the reload toast again
 // after the extension has already dropped off the installed list.
 let pendingReloadNotice = null;
 
 /**
- * Records an uninstall in the session set, the removed history, and the audit log.
+ * Records an uninstall in the session map, the removed history, and the audit log.
  * The pane refresh that follows drops the extension from Extension threats.
  */
 function noteExtensionRemoved(history, audit, items, action) {
-    for (const item of items) removedThisSession.add(String(item.extension.id || '').toLowerCase());
+    for (const item of items) {
+        const raw = String((item.extension && item.extension.id) || '');
+        const key = raw.toLowerCase();
+        if (!key) continue;
+        const version = (item.extension.packageJSON && item.extension.packageJSON.version) || 'unknown';
+        removedThisSession.set(key, { id: raw, version });
+    }
     if (action === 'auto' && items.length > 0) {
         const first = items[0];
         pendingReloadNotice = {
@@ -771,8 +770,9 @@ function getPaneStatus(context, proxyController) {
     const proxyStatus = proxyController ? proxyController.getStatus() : { proxyEnabled: true, proxyRunning: false, proxyUrl: null };
     return {
         pendingReload: removedThisSession.size,
-        // Named so the reload notice can offer the undo for a single removal.
-        removedIds: [...removedThisSession],
+        // Id plus the version recorded at removal, so the reload notice can
+        // tell the user which version to install after they allowlist the id.
+        removedExtensions: [...removedThisSession.values()],
         registry,
         registryMethod: method,
         detectedRegistry: detected,

@@ -18,7 +18,7 @@ const MAX_DETAILS = 25;
 
 /**
  * Builds the threat list for one scan.
- * @param {{found?: Array<{extension: any, advisory: any}>, fileThreats?: any[], removedIds?: Set<string>}} input
+ * @param {{found?: Array<{extension: any, advisory: any}>, fileThreats?: any[], removedIds?: Set<string>|Map<string, any>}} input
  *   `found` are flagged extensions. `removedIds` are lowercase ids already uninstalled.
  */
 function describeThreats({ found = [], fileThreats = [], removedIds = new Set() } = {}) {

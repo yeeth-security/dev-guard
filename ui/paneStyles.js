@@ -200,6 +200,7 @@ const PANE_CSS = `
   /* Restore and Revoke sit on their own line under the threat type. */
   .evt__actions { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 4px; }
   .evt__actions .link--sm { margin-left: 0; }
+  .evt__hint { flex: 1 0 100%; font-size: 11.5px; line-height: 1.4; color: var(--muted); }
   .inv { padding: 7px 0; border-bottom: 1px solid var(--hair); }
   .inv:last-child { border-bottom: 0; padding-bottom: 0; }
   .inv__id { font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }

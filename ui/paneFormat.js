@@ -153,6 +153,27 @@ function computeVerdict({ status = {}, runs = [], fileThreats = [], threatCount,
  * VS Code records `gallery` / `vsix` / `resource` in extensions.json; those words
  * mean little to most users, so the pane spells out where the extension came from.
  */
+/**
+ * How to put a removed extension back. This is guidance, not an action:
+ * the user adds the id to the allowlist themselves, then installs the
+ * version DevGuard removed. One entry names that version. Several entries
+ * point at the audit log, which keeps one version per removal.
+ * Returns '' when there is nothing to say.
+ */
+function reinstallGuidance(entries) {
+    const list = (Array.isArray(entries) ? entries : []).filter(item => item && item.id);
+    if (list.length === 0) return '';
+    if (list.length > 1) {
+        return 'To reinstall one, add its id to the allowlist, then install the version named on its removal in the audit log.';
+    }
+    const id = String(list[0].id);
+    const version = String(list[0].version || '');
+    if (version && version !== 'unknown') {
+        return `To reinstall ${id}, add it to the allowlist, then install version ${version} from the Extensions view.`;
+    }
+    return `To reinstall ${id}, add it to the allowlist, then install it from the Extensions view.`;
+}
+
 function sourceLabel(source) {
     const names = {
         gallery: 'From the marketplace',
@@ -163,4 +184,4 @@ function sourceLabel(source) {
     return names[String(source || 'unknown').toLowerCase()] || esc(String(source));
 }
 
-module.exports = { esc, fmtTime, fmtClock, fmtDay, fmtDateTime, fmtNum, humanize, registryLabel, registryShort, sourceLabel, hashChip, ringSvg, computeVerdict };
+module.exports = { esc, fmtTime, fmtClock, fmtDay, fmtDateTime, fmtNum, humanize, registryLabel, registryShort, sourceLabel, hashChip, ringSvg, computeVerdict, reinstallGuidance };

@@ -408,7 +408,7 @@ test('pane page has a Show more pager for every list section', () => {
     assert.ok(html.includes('delete state.shown[key]'), 'collapsing a dropdown resets Show more');
 });
 
-test('a removed extension offers allow and reinstall, once, and not when already allowed', () => {
+test('a removed extension explains how to reinstall, once, and not when already allowed', () => {
     const now = Date.now();
     const audit = [
         { at: now - 10, type: 'removed', id: 'wrong.ext', version: '1.0.0', detail: 'auto' },
@@ -417,22 +417,25 @@ test('a removed extension offers allow and reinstall, once, and not when already
     ];
     const data = { status: { removalMode: 'auto' }, runs: [], audit, allowlist: ['allowed.ext'], nonce: 'n' };
     const { audit: html } = renderParts(data);
-    assert.equal((html.match(/data-allow-reinstall="wrong\.ext"/g) || []).length, 1, 'one recovery button per id');
-    assert.ok(!html.includes('data-allow-reinstall="allowed.ext"'), 'an allowed extension needs no undo');
-    assert.match(html, /data-allow-reinstall="wrong\.ext"[^>]*>Allow and reinstall<\/button>/);
+    const hint = 'To reinstall wrong.ext, add it to the allowlist, then install version 1.0.0 from the Extensions view.';
+    assert.equal((html.match(/install version 1\.0\.0/g) || []).length, 1, 'one hint per id');
+    assert.ok(html.includes(hint));
+    assert.ok(!html.includes('install version 2.0.0'), 'an allowed extension needs no reinstall hint');
+    assert.ok(!html.includes('Allow and reinstall'));
+    assert.ok(!html.includes('data-allow-reinstall'));
 
     // After the reload the hero says Protected but the removal is still recent,
-    // so the notice under it must offer the same undo.
+    // so the notice under it repeats the same steps and the recorded version.
     const cleanRun = [{ at: now, trigger: 'manual', installed: 1, findings: 0, removed: 0, advisoryCount: 5 }];
     const hero = renderParts({ ...data, runs: cleanRun, audit }).hero;
     assert.ok(hero.includes('Protected'));
-    assert.ok(hero.includes('data-allow-reinstall="wrong.ext"'), 'the removal notice offers the undo');
-    assert.ok(hero.includes('flagged wrongly'), 'the notice names the false-positive case');
+    assert.ok(hero.includes(hint));
 
-    // Two removals: the hero cannot pick one, so it points at the audit log.
-    const two = renderParts({ ...data, runs: cleanRun, audit: [...audit, { at: now - 5, type: 'removed', id: 'other.ext', version: '1.0.0' }] }).hero;
-    assert.ok(!two.includes('data-allow-reinstall='), 'no ambiguous button when several were removed');
-    assert.ok(two.includes('audit log'));
+    // Two removals: the hero cannot pick one version, so it points at the audit log.
+    const two = renderParts({ ...data, runs: cleanRun, audit: [...audit, { at: now - 5, type: 'removed', id: 'other.ext', version: '3.0.0' }] }).hero;
+    assert.ok(two.includes('version named on its removal in the audit log'));
+    assert.ok(!two.includes('install version 1.0.0'));
+    assert.ok(!two.includes('install version 3.0.0'));
 });
 
 test('the removal notice ignores removals older than a day', () => {
@@ -441,24 +444,31 @@ test('the removal notice ignores removals older than a day', () => {
         status: {}, runs: [{ at, trigger: 'manual', installed: 1, findings: 0, removed: 0 }],
         audit: [{ at, type: 'removed', id: 'old.ext', version: '1' }], nonce: 'n'
     }).hero;
-    assert.ok(!hero.includes('data-allow-reinstall='));
+    assert.ok(!hero.includes('allowlist'));
 });
 
-test('the pending-reload notice offers the undo for a single removal', () => {
+test('the pending-reload notice names the removed version and the allowlist step', () => {
     const pending = renderParts({
-        status: { pendingReload: 1, removedIds: ['wrong.ext'] },
+        status: { pendingReload: 1, removedExtensions: [{ id: 'wrong.ext', version: '1.4.2' }] },
         runs: [{ at: Date.now(), trigger: 'manual', installed: 2, findings: 0, removed: 1 }],
-        audit: [{ at: Date.now(), type: 'removed', id: 'wrong.ext', version: '1', detail: 'auto' }], nonce: 'n'
+        audit: [{ at: Date.now(), type: 'removed', id: 'wrong.ext', version: '1.4.2', detail: 'auto' }], nonce: 'n'
     }).hero;
-    assert.match(pending, /Removed extensions stay loaded until you reload\. If that was a mistake/);
-    assert.ok(pending.includes('data-allow-reinstall="wrong.ext"'));
+    assert.match(pending, /Removed extensions stay loaded until you reload\./);
+    assert.ok(pending.includes('To reinstall wrong.ext, add it to the allowlist, then install version 1.4.2 from the Extensions view.'));
     assert.ok(pending.includes('id="reload"'), 'reload stays the primary action');
+    assert.ok(!pending.includes('Allow and reinstall'));
 
     const many = renderParts({
-        status: { pendingReload: 2, removedIds: ['wrong.ext', 'other.ext'] },
+        status: {
+            pendingReload: 2,
+            removedExtensions: [
+                { id: 'wrong.ext', version: '1.4.2' },
+                { id: 'other.ext', version: '3.0.0' }
+            ]
+        },
         runs: [{ at: Date.now(), trigger: 'manual', installed: 2, findings: 0, removed: 2 }],
         audit: [], nonce: 'n'
     }).hero;
-    assert.ok(!many.includes('data-allow-reinstall='), 'no ambiguous button for two removals');
-    assert.ok(many.includes('from the audit log'));
+    assert.ok(many.includes('version named on its removal in the audit log'));
+    assert.ok(!many.includes('install version 1.4.2'));
 });

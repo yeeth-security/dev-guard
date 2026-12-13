@@ -5,7 +5,7 @@ Notable changes to Dev-Guard, newest first. Dates are the Open VSX publish dates
 ## [Unreleased]
 
 ### Added
-- **Allow and reinstall** on a removal in the audit log and on the recent-removal notice under the verdict. It asks for confirmation, adds the extension to `devGuard.allowlist`, and installs the latest version again, so a wrong removal no longer needs a manual Settings edit. If the install fails, the allowlist entry is kept and the pane says how to finish.
+- After a removal, the pane and the audit log say how to put the extension back: add its id to `devGuard.allowlist`, then install the version that was removed. The version is the one recorded when DevGuard uninstalled it.
 
 ## [0.1.2] - 2026-11-04
 

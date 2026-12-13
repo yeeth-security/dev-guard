@@ -7,7 +7,7 @@
  * dividers on the timeline rail instead of repeating in every row.
  */
 
-const { esc, fmtTime, fmtDay, fmtClock, fmtNum, humanize, hashChip } = require('./paneFormat');
+const { esc, fmtTime, fmtDay, fmtClock, fmtNum, humanize, hashChip, reinstallGuidance } = require('./paneFormat');
 const { REMOVAL_GUIDE_URL } = require('../notifier');
 const { renderRunFound } = require('./paneThreats');
 
@@ -322,17 +322,15 @@ function renderAudit(events, allowlist, allowedFiles = [], quarantined = []) {
                 : '';
             action = `${restoreBtn}${guideLink('link link--sm')}`;
         } else if (e.type === 'removed') {
-            // Recovery for a wrong removal. The live threat row already has
-            // Allow; after an uninstall the row is gone, so the audit entry is
-            // the only place the user can still undo it. One button per id:
-            // auto mode can log the same removal more than once.
+            // The live threat row is gone after uninstall, so this entry is
+            // where a wrong removal is explained. One hint per id: auto mode
+            // can log the same removal more than once. The version is the one
+            // recorded on the event, not whatever the gallery would install now.
             const removedId = String(e.id || '');
-            const canRestore = Boolean(removedId) && !allowed.has(removedId.toLowerCase()) && !seenRemoved.has(removedId.toLowerCase());
-            if (canRestore) seenRemoved.add(removedId.toLowerCase());
-            const restore = canRestore
-                ? `<button type="button" class="link link--sm" data-allow-reinstall="${esc(removedId)}" title="Add this extension to the allowlist and install the latest version again">Allow and reinstall</button>`
-                : '';
-            action = `${restore}${guideLink('link link--sm')}`;
+            const canGuide = Boolean(removedId) && !allowed.has(removedId.toLowerCase()) && !seenRemoved.has(removedId.toLowerCase());
+            if (canGuide) seenRemoved.add(removedId.toLowerCase());
+            const hint = canGuide ? reinstallGuidance([{ id: removedId, version: e.version }]) : '';
+            action = `${hint ? `<span class="evt__hint">${esc(hint)}</span>` : ''}${guideLink('link link--sm')}`;
         }
         return `<li class="evt evt--${tone || 'plain'}" data-row>
           <div class="run__head"><span class="run__time">${fmtClock(e.at)}</span><span class="evt__type ${tone}">${label}</span></div>
