@@ -2,18 +2,17 @@
  * Incremental and full sync client for pkgscan.dev advisories.
  *
  * Key behaviours:
- *   - Routine 5-minute polls fetch a small page (`limit=20`) with `If-None-Match`
- *     (ETag) and `updatedSince`, paging deeper only when every item on the page
- *     is newer than our persisted pointer (minus a 10-minute overlap).
- *   - If incremental paging exceeds `MAX_INCREMENTAL_PAGES` or the pointer is
- *     older than 14 days / 24h full-sync interval, we run a full resync.
+ *   - Routine 5-minute polls send `If-None-Match` (ETag) and `updatedSince`
+ *     (pointer minus a 10-minute overlap), paging forward only when more rows
+ *     remain newer than the cutoff.
+ *   - If the pointer is missing, older than 14 days, or past the 24h full-sync
+ *     interval, we run a full resync.
  *   - Items with `withdrawn: true` remove matching entries during merge.
  *   - Advisories with `windows[].state === "REMOVED"` are kept because an
  *     already-installed copy on disk remains dangerous until uninstalled.
  */
 
 const {
-    MAX_INCREMENTAL_PAGES,
     getOverlapCutoffMs,
     hasReachedPointer,
     loadSyncState,
@@ -24,8 +23,7 @@ const {
 } = require('./state');
 
 const PKGSCAN_ADVISORIES_URL = 'https://www.pkgscan.dev/api/advisories';
-const PKGSCAN_FULL_PAGE_SIZE = 100;
-const PKGSCAN_POLL_PAGE_SIZE = 20;
+const PKGSCAN_PAGE_SIZE = 100;
 const PKGSCAN_FETCH_TIMEOUT_MS = 15000;
 const PKGSCAN_MAX_ATTEMPTS = 4;
 
@@ -91,16 +89,15 @@ function toAdvisoryEntry(item, options = {}) {
 /**
  * Builds the pkgscan query URL with forward-compatible filter parameters.
  */
-function buildAdvisoriesUrl({ baseUrl = PKGSCAN_ADVISORIES_URL, limit, offset = 0, registry = null, updatedSince = null, after = null }) {
+function buildAdvisoriesUrl({ baseUrl = PKGSCAN_ADVISORIES_URL, limit = PKGSCAN_PAGE_SIZE, offset = 0, registry = null, updatedSince = null }) {
     const params = new URLSearchParams({
         kind: 'malicious',
         ecosystem: 'vscode-extension',
+        registry: registry || 'vscode-extension',
         limit: String(limit),
         offset: String(offset)
     });
-    if (registry) params.set('registry', registry);
     if (updatedSince) params.set('updatedSince', updatedSince);
-    if (after) params.set('after', after);
     return `${baseUrl}?${params.toString()}`;
 }
 
@@ -173,7 +170,7 @@ function mergeAdvisories(existing, fresh) {
  * Fetches advisories from pkgscan.dev (either incremental since pointer or full).
  */
 async function fetchPkgscanAdvisories({ pointer = null, full = true, registry = null, etag = null, baseUrl = PKGSCAN_ADVISORIES_URL, fetchImpl = fetch } = {}) {
-    const limit = full ? PKGSCAN_FULL_PAGE_SIZE : PKGSCAN_POLL_PAGE_SIZE;
+    const limit = PKGSCAN_PAGE_SIZE;
     const cutoffMs = !full && pointer ? getOverlapCutoffMs(pointer) : NaN;
     const updatedSince = Number.isFinite(cutoffMs) ? new Date(cutoffMs).toISOString() : null;
     const allowedRegistries = registry ? registry.split(',').map(s => s.trim()).filter(Boolean) : null;
@@ -191,17 +188,15 @@ async function fetchPkgscanAdvisories({ pointer = null, full = true, registry = 
 
     const collect = items => {
         for (const item of items) {
-            if (item) rawItems.push(item);
+            if (!item) continue;
+            rawItems.push(item);
             if (!full && pointer && hasReachedPointer(item, pointer)) {
                 reachedPointer = true;
-                const entry = toAdvisoryEntry(item, { allowedRegistries });
-                if (entry) entries.push(entry);
-                return false;
             }
             const entry = toAdvisoryEntry(item, { allowedRegistries });
             if (entry) entries.push(entry);
         }
-        return true;
+        return !reachedPointer;
     };
 
     const firstItems = Array.isArray(first.data && first.data.items) ? first.data.items : [];
@@ -209,21 +204,16 @@ async function fetchPkgscanAdvisories({ pointer = null, full = true, registry = 
     let keepGoing = collect(firstItems);
     scannedPages++;
     let offset = firstItems.length;
-    let after = first.data && typeof first.data.nextCursor === 'string' ? first.data.nextCursor : null;
 
     while (keepGoing && offset < total) {
-        if (!full && scannedPages >= MAX_INCREMENTAL_PAGES) {
-            return { notModified: false, entries, rawItems, complete: false, exceededPageLimit: true, etag: first.etag, minWaitMs: first.minWaitMs };
-        }
         await sleep(50);
-        const pageUrl = buildAdvisoriesUrl({ baseUrl, limit, offset, registry, updatedSince, after });
+        const pageUrl = buildAdvisoriesUrl({ baseUrl, limit, offset, registry, updatedSince });
         const page = await fetchPageWithMeta(pageUrl, { fetchImpl });
         const items = Array.isArray(page.data && page.data.items) ? page.data.items : [];
         if (items.length === 0) break;
         keepGoing = collect(items);
         scannedPages++;
         offset += items.length;
-        after = page.data && typeof page.data.nextCursor === 'string' ? page.data.nextCursor : null;
     }
 
     return { notModified: false, entries, rawItems, complete: true, reachedPointer, scannedPages, etag: first.etag, minWaitMs: first.minWaitMs };
@@ -231,8 +221,7 @@ async function fetchPkgscanAdvisories({ pointer = null, full = true, registry = 
 
 module.exports = {
     PKGSCAN_ADVISORIES_URL,
-    PKGSCAN_FULL_PAGE_SIZE,
-    PKGSCAN_POLL_PAGE_SIZE,
+    PKGSCAN_PAGE_SIZE,
     toAdvisoryEntry,
     buildAdvisoriesUrl,
     fetchPageWithMeta,

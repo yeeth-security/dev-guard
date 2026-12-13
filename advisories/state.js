@@ -28,9 +28,6 @@ const FULL_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
 // If the extension was closed for more than 14 days, do a full resync.
 const MAX_GAP_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
 
-// Safety valve: if incremental paging takes more than 10 pages, do a full sync.
-const MAX_INCREMENTAL_PAGES = 10;
-
 /**
  * Parses an ISO date string into milliseconds since epoch.
  * Returns NaN when the input is not a valid date string.
@@ -235,7 +232,6 @@ module.exports = {
     OVERLAP_MS,
     FULL_SYNC_INTERVAL_MS,
     MAX_GAP_MS,
-    MAX_INCREMENTAL_PAGES,
     timestampValue,
     defaultSyncState,
     isValidPointer,
