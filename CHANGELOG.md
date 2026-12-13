@@ -2,12 +2,16 @@
 
 Notable changes to Dev-Guard, newest first. Dates are the Open VSX publish dates. 0.0.7 and 0.0.8 were never published. Their changes shipped in 0.1.0's predecessor, 0.0.9.
 
-## [Unreleased]
+## [0.1.3] - 2026-12-13
 
 ### Changed
 - File-scan detection signatures (the npm config filename and the PowerShell downloader name) moved from JavaScript into `scanner/signatures.json`. String-based package scanners such as GuardDog matched our own detection data as if it were malicious behaviour, which made pkgscan.dev report the extension as suspicious. No detection behaviour changed.
+
 ### Fixed
 - The pane no longer says **Protected** while the Health check has open actions. A clean scan with the marketplace proxy off or waiting for its restart now reads **Partially protected · N actions needed** and names what is left to do, instead of licensing the user to skip the list below it (ENG-36, DGV-005). The two counts come from one function, so they cannot disagree again.
+- Unfiltered advisory polls send `registry=vscode-extension` so Cursor and sideloaded-VSIX setups do not page through non-extension advisories and hit the API rate limit.
+- Incremental sync keeps every advisory on a fetched page instead of aborting after 10 pages and restarting from page 0.
+- Background and startup scans reuse a fresh on-disk advisory cache across editor windows.
 
 ## [0.1.2] - 2026-11-04
 
