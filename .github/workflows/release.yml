@@ -6,9 +6,17 @@ name: release
 # already tagged/released the run is a no-op, so the flow is:
 #   1. Bump "version" in package.json.
 #   2. Merge to main.
-#   3. This workflow validates the JS, packages the VSIX, tags v<version>,
-#      publishes the release (notes + SHA256 checksum), then dispatches the
-#      publish workflow (Open VSX and Visual Studio Marketplace).
+#   3. This workflow points the README's pkgscan.dev badge at that version,
+#      validates the JS, packages the VSIX, tags v<version>, publishes the
+#      release (notes + SHA256 checksum), then dispatches the publish workflow
+#      (Open VSX and Visual Studio Marketplace).
+#
+# The badge rewrite has to happen here, in the run that creates the tag. The
+# publish workflow checks out the version tag and publishes that commit, so the
+# README the registries show is the one in the tagged tree. A separate workflow
+# triggered by the same push finishes after this one has already packaged and
+# tagged, which is how every release up to 0.1.3 shipped the previous version's
+# badge. If the push below fails, the run stops instead of tagging a stale pin.
 #
 # Releases created with GITHUB_TOKEN do not trigger other workflows, which is
 # why the publish workflow is dispatched explicitly. Manual dispatch is still
@@ -42,6 +50,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
@@ -95,6 +104,36 @@ jobs:
             exit 1
           fi
 
+      - name: Point the README badge at this version
+        if: steps.check.outputs.release == 'true'
+        id: badge
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The badge is version-pinned, so it has to name the version being
+          # released before the tag exists. The rewrite is committed so the
+          # tagged tree, which the publish workflow builds the registries from,
+          # carries it. [skip ci] keeps this run the only one that releases.
+          if node scripts/sync-badge.js --version "$VERSION" --check; then
+            echo "README.md already names v$VERSION"
+          elif [ "$GITHUB_REF_TYPE" != "branch" ]; then
+            echo "::error::README.md points at a different version and this run cannot rewrite it, because it is not running on a branch. Run 'npm run sync-badge', commit the result, and release again."
+            exit 1
+          else
+            node scripts/sync-badge.js --version "$VERSION"
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            gh auth setup-git
+            git add README.md
+            git commit -m "docs: point pkgscan.dev badge at v$VERSION [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+            node scripts/sync-badge.js --version "$VERSION" --check
+            echo "::notice::README.md badge bump committed; v$VERSION is tagged on that commit."
+          fi
+
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Validate extension sources
         if: steps.check.outputs.release == 'true'
         run: node --check extension.js && node --check telemetry.js
@@ -118,7 +157,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.version.outputs.tag }}"
-          args=(--title "$TAG" --generate-notes --target "$GITHUB_SHA")
+          args=(--title "$TAG" --generate-notes --target "${{ steps.badge.outputs.sha }}")
           if [ "${{ inputs.prerelease }}" = "true" ]; then
             args+=(--prerelease)
           fi
