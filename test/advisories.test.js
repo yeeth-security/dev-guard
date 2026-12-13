@@ -33,6 +33,7 @@ const {
 
 const {
     toAdvisoryEntry,
+    buildAdvisoriesUrl,
     mergeAdvisories,
     fetchPkgscanAdvisories
 } = require('../advisories/sync');
@@ -161,4 +162,40 @@ test('mergeAdvisories de-duplicates by ID and drops withdrawn advisories, and ET
     assert.equal(seenHeaders['if-none-match'], '"etag-123"');
     assert.equal(res304.notModified, true);
     assert.equal(res304.minWaitMs, 420000);
+});
+
+test('buildAdvisoriesUrl filters to vscode-extension when registry is omitted and incremental sync keeps full pages', async () => {
+    const unfiltered = new URL(buildAdvisoriesUrl({ limit: 100, offset: 0, registry: null }));
+    assert.equal(unfiltered.searchParams.get('registry'), 'vscode-extension');
+    assert.equal(unfiltered.searchParams.get('ecosystem'), 'vscode-extension');
+
+    const specific = new URL(buildAdvisoriesUrl({ limit: 100, offset: 0, registry: 'vscode-marketplace' }));
+    assert.equal(specific.searchParams.get('registry'), 'vscode-marketplace');
+
+    const pointer = { updatedAt: '2026-10-30T15:30:00.000Z', id: 'adv-old' };
+    const seenUrls = [];
+    const res = await fetchPkgscanAdvisories({
+        pointer,
+        full: false,
+        registry: null,
+        fetchImpl: async url => {
+            seenUrls.push(url);
+            return {
+                status: 200,
+                ok: true,
+                headers: new Map(),
+                json: async () => ({
+                    total: 3,
+                    items: [
+                        { id: 'adv-new-1', ecosystem: 'vscode-extension', registry: 'vscode-marketplace', namespace: 'pub', name: 'one', version: '1.0.0', updatedAt: '2026-10-30T16:00:00.000Z' },
+                        { id: 'adv-old', ecosystem: 'vscode-extension', registry: 'vscode-marketplace', namespace: 'pub', name: 'old', version: '1.0.0', updatedAt: '2026-10-30T15:00:00.000Z' },
+                        { id: 'adv-new-2', ecosystem: 'vscode-extension', registry: 'openvsx', namespace: 'pub', name: 'two', version: '1.0.0', updatedAt: '2026-10-30T15:50:00.000Z' }
+                    ]
+                })
+            };
+        }
+    });
+    assert.equal(seenUrls.length, 1);
+    assert.equal(res.reachedPointer, true);
+    assert.equal(res.entries.length, 3);
 });

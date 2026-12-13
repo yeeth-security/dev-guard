@@ -822,21 +822,23 @@ async function getPkgscanAdvisories(context, { trigger = 'poll', registry = null
     const now = Date.now();
     const hasCached = Boolean(cache && cache.entries.length > 0);
 
-    // On rapid extension-change events, reuse a very fresh sync instead of re-polling.
-    if (trigger === 'change' && hasCached && state.lastSuccessAt && (now - state.lastSuccessAt) < RECENT_SYNC_REUSE_MS) {
+    const registryChanged = Boolean(cache && (cache.registry || null) !== (registry || null));
+    const lastFreshAt = Math.max(state.lastSuccessAt || 0, Number(cache && cache.timestamp) || 0);
+
+    // Reuse a fresh cache across windows and rapid events instead of re-polling.
+    if (trigger !== 'manual' && hasCached && !registryChanged && lastFreshAt && (now - lastFreshAt) < RECENT_SYNC_REUSE_MS) {
+        const syncedState = state.failureCount || (state.lastSuccessAt || 0) < lastFreshAt
+            ? { ...state, lastSuccessAt: lastFreshAt, failureCount: 0 }
+            : state;
+        if (syncedState !== state) saveSyncState(context, syncedState);
         latestAdvisories = cache.entries;
-        return { entries: cache.entries, source: 'pkgscan.dev cache', stale: false, state };
+        return { entries: cache.entries, source: 'pkgscan.dev cache', stale: false, state: syncedState };
     }
 
-    const registryChanged = Boolean(cache && (cache.registry || null) !== (registry || null));
-    let full = shouldForceFullSync(state, now, hasCached) || registryChanged;
+    const full = shouldForceFullSync(state, now, hasCached) || registryChanged;
 
     try {
-        let result = await fetchPkgscanAdvisories({ pointer: state.pointer, full, registry, etag: state.etag });
-        if (!full && result.exceededPageLimit) {
-            full = true;
-            result = await fetchPkgscanAdvisories({ pointer: null, full: true, registry, etag: null });
-        }
+        const result = await fetchPkgscanAdvisories({ pointer: state.pointer, full, registry, etag: state.etag });
         if (result.notModified && hasCached) {
             const nextState = recordSyncSuccess(state, { items: [], full: false, etag: result.etag, minWaitMs: result.minWaitMs, now });
             saveSyncState(context, nextState);
