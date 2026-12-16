@@ -23,6 +23,7 @@
 const vscode = require('vscode');
 const crypto = require('crypto');
 const os = require('os');
+const { policyEndpoint, installedExtensionPayload } = require('./orgPolicy');
 
 const DEFAULT_ENDPOINT = 'https://www.pkgscan.dev/api/telemetry/dev-guard';
 const INSTALL_ID_KEY = 'devGuard.installId';
@@ -205,6 +206,7 @@ function createTelemetry(context, options = {}) {
             if (queue.length === 0) return;
 
             const events = queue.splice(0, MAX_QUEUE);
+            const seatToken = readSeatToken();
             const payload = {
                 v: 1, installId, sessionId,
                 extension: {
@@ -217,6 +219,13 @@ function createTelemetry(context, options = {}) {
                 },
                 events
             };
+            if (seatToken) {
+                payload.seatToken = seatToken;
+                const installed = typeof options.getInstalledExtensions === 'function'
+                    ? options.getInstalledExtensions()
+                    : [];
+                payload.extensions = installedExtensionPayload(installed);
+            }
             const controller = new AbortController();
             activeController = controller;
             const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
@@ -258,7 +267,38 @@ function createTelemetry(context, options = {}) {
         }
     }
 
-    return { record, recordState, recordOnce, flush, showNoticeOnce, dispose };
+    function readSeatToken() {
+        if (typeof options.getSeatToken !== 'function') return '';
+        try {
+            return String(options.getSeatToken() || '').trim().slice(0, 96);
+        } catch (_error) {
+            return '';
+        }
+    }
+
+    async function pullExtensionPolicy() {
+        const token = readSeatToken();
+        if (!token || disposed) return null;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
+        if (typeof timer.unref === 'function') timer.unref();
+        try {
+            const response = await fetchImpl(policyEndpoint(endpoint), {
+                method: 'GET',
+                headers: { authorization: `Bearer ${token}` },
+                signal: controller.signal
+            });
+            if (!response.ok) return null;
+            const body = await response.json();
+            return body && body.extensionPolicy ? body.extensionPolicy : null;
+        } catch (_error) {
+            return null;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    return { record, recordState, recordOnce, flush, pullExtensionPolicy, showNoticeOnce, dispose };
 }
 
 module.exports = { createTelemetry, bucketCount, bucketDuration, sanitizeProps, stateFingerprint };

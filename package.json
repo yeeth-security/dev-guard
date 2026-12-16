@@ -46,6 +46,14 @@
                 "title": "Dev-Guard: Toggle Local Marketplace Proxy"
             },
             {
+                "command": "devGuard.signIn",
+                "title": "Dev-Guard: Sign in to pkgscan.dev"
+            },
+            {
+                "command": "devGuard.signOut",
+                "title": "Dev-Guard: Sign out of pkgscan.dev"
+            },
+            {
                 "command": "extension-security-auditor.checkExtensions",
                 "title": "Extension Security Auditor: Check Installed Extensions"
             }

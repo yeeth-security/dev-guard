@@ -9,6 +9,7 @@
 
 const { esc, fmtTime, fmtDay, fmtClock, fmtNum, humanize, hashChip } = require('./paneFormat');
 const { openActionCount } = require('../hardening');
+const { ONE_TIME_ALLOW_DETAIL } = require('../audit');
 const { REMOVAL_GUIDE_URL } = require('../notifier');
 const { renderRunFound } = require('./paneThreats');
 
@@ -300,7 +301,8 @@ function renderAudit(events, allowlist, allowedFiles = [], quarantined = []) {
     const seenAllowedFiles = new Set();
     const seenQuarantined = new Set();
     return timeline(events, e => {
-        const [label, baseTone] = AUDIT_LABELS[e.type] || [esc(e.type), ''];
+        const [baseLabel, baseTone] = AUDIT_LABELS[e.type] || [esc(e.type), ''];
+        const label = e.type === 'allowed' && e.detail === ONE_TIME_ALLOW_DETAIL ? 'Allowed once' : baseLabel;
         const tone = e.type === 'scanned' && e.flagged ? 'bad' : baseTone;
         const subject = e.id ? `${esc(e.id)}${e.version ? `@${esc(e.version)}` : ''}` : (e.detail ? esc(e.detail) : '');
         // Threat type stays on the subject line. Restore / Revoke get the line under it.

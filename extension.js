@@ -17,9 +17,17 @@
  */
 
 const vscode = require('vscode');
+const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
 const { createTelemetry, bucketCount, bucketDuration } = require('./telemetry');
+const {
+    SESSION_SECRET_KEY,
+    buildSignInUrl,
+    parseAuthCallbackQuery,
+    policyRemovals,
+    loadInstallTimes
+} = require('./orgPolicy');
 const {
     loadSyncState,
     saveSyncState,
@@ -178,7 +186,40 @@ function getRemovalMode() {
 function activate(context) {
     console.log('Extension Security Auditor is now active!');
 
-    const telemetry = createTelemetry(context);
+    let sessionKey = '';
+    let pendingAuthState = '';
+    if (context.secrets && typeof context.secrets.get === 'function') {
+        void Promise.resolve(context.secrets.get(SESSION_SECRET_KEY)).then(stored => {
+            if (typeof stored === 'string' && stored.trim()) {
+                sessionKey = stored.trim();
+                pane?.refresh();
+            }
+        }).catch(() => {});
+    }
+
+    const telemetry = createTelemetry(context, {
+        getSeatToken: () => sessionKey,
+        getInstalledExtensions: () => {
+            const all = vscode.extensions.all || [];
+            const times = loadInstallTimes(context.extensionPath);
+            const provenance = loadExtensionProvenance(all);
+            const hashed = new Map(
+                hashExtensions(all, provenance).map(row => [String(row.id).toLowerCase(), row])
+            );
+            return all.map(ext => {
+                const meta = hashed.get(String(ext.id || '').toLowerCase());
+                return {
+                    id: ext.id,
+                    packageJSON: ext.packageJSON,
+                    isEnabled: ext.isEnabled,
+                    enabled: ext.enabled,
+                    installedAt: times.get(String(ext.id || '').toLowerCase()) || null,
+                    sha256: meta && meta.hash,
+                    source: meta && meta.source
+                };
+            });
+        }
+    });
     activeTelemetry = telemetry;
     const outputChannel = vscode.window.createOutputChannel('Extension Security Auditor');
     showAutoModeDisclosureOnce(context, vscode, getRemovalMode(), telemetry);
@@ -263,7 +304,9 @@ function activate(context) {
         history,
         audit,
         telemetry,
-        getStatus: () => getPaneStatus(context, proxyController),
+        getStatus: () => ({ ...getPaneStatus(context, proxyController), signedIn: Boolean(sessionKey) }),
+        onSignIn: () => startBrowserSignIn(),
+        onSignOut: () => signOutSession(),
         getFileThreats: () => latestFileThreats,
         getQuarantined: () => listQuarantined(context),
         onQuarantineFile: async filePath => {
@@ -407,6 +450,50 @@ function activate(context) {
             () => monitor.executeCycle('manual')
         );
     };
+    const startBrowserSignIn = async () => {
+        pendingAuthState = crypto.randomBytes(16).toString('hex');
+        const scheme = (vscode.env && vscode.env.uriScheme) || 'vscode';
+        const extId = (context.extension && context.extension.id) || 'yeeth.dev-guard';
+        const redirectUri = `${scheme}://${extId}/auth`;
+        const url = buildSignInUrl(process.env.DEV_GUARD_TELEMETRY_URL, redirectUri, pendingAuthState);
+        if (vscode.env && typeof vscode.env.openExternal === 'function' && vscode.Uri && typeof vscode.Uri.parse === 'function') {
+            await vscode.env.openExternal(vscode.Uri.parse(url));
+        }
+    };
+
+    const signOutSession = async () => {
+        sessionKey = '';
+        pendingAuthState = '';
+        try {
+            await context.secrets?.delete?.(SESSION_SECRET_KEY);
+        } catch (_error) { /* ignore */ }
+        pane?.refresh();
+        vscode.window.setStatusBarMessage?.('DevGuard: signed out of pkgscan.dev', 3000);
+    };
+
+    const uriHandler = typeof vscode.window?.registerUriHandler === 'function'
+        ? vscode.window.registerUriHandler({
+            handleUri: async uri => {
+                if (!uri || (uri.path && uri.path !== '/auth' && uri.path !== 'auth')) return;
+                const parsed = parseAuthCallbackQuery(uri.query, pendingAuthState);
+                if (!parsed.ok) {
+                    void vscode.window.showErrorMessage?.('DevGuard: sign-in callback could not be verified. Please try signing in again.');
+                    return;
+                }
+                pendingAuthState = '';
+                sessionKey = parsed.key;
+                try {
+                    await context.secrets?.store?.(SESSION_SECRET_KEY, sessionKey);
+                } catch (_error) { /* ignore */ }
+                pane?.refresh();
+                vscode.window.setStatusBarMessage?.('DevGuard: signed in to pkgscan.dev', 3000);
+                telemetry.record('manual_scan_triggered', { from: 'signin' });
+                void telemetry.flush();
+                void monitor.executeCycle('manual');
+            }
+        })
+        : { dispose() {} };
+
     const commandDisposables = [
         'devGuard.checkExtensions',
         'extension-security-auditor.checkExtensions'
@@ -420,7 +507,10 @@ function activate(context) {
         vscode.commands.registerCommand('devGuard.toggleProxy', () => {
             const next = !proxyController.getStatus().proxyEnabled;
             void proxyController.setEnabled(next, 'command');
-        })
+        }),
+        vscode.commands.registerCommand('devGuard.signIn', () => { void startBrowserSignIn(); }),
+        vscode.commands.registerCommand('devGuard.signOut', () => { void signOutSession(); }),
+        uriHandler
     );
 
     // Settings edits do not go through the pane's Allow / Revoke buttons.
@@ -903,6 +993,29 @@ function classifySource(source) {
 }
 
 /**
+ * Uninstalls extensions the workspace deny list still sees on this machine.
+ * The local allowlist does not override that list. A workspace allow entry does.
+ */
+async function enforceOrgDenyList(policy, telemetry) {
+    const installed = (vscode.extensions.all || []).filter(ext => isStillOnDisk(ext));
+    const targets = policyRemovals(installed, policy);
+    if (targets.length === 0) return;
+    const findings = targets.map(extension => ({
+        extension,
+        advisory: { severity: 'high', title: 'Denied by the workspace extension list' }
+    }));
+    const { removed } = await uninstallFindings(vscode, findings, telemetry, 'uninstall_clicked');
+    if (!removed || removed.length === 0) return;
+    const choice = await vscode.window.showWarningMessage(
+        `DevGuard removed ${removed.length} extension${removed.length === 1 ? '' : 's'} on your workspace deny list. Reload the window to finish.`,
+        'Reload Window'
+    );
+    if (choice === 'Reload Window') {
+        await vscode.commands.executeCommand('workbench.action.reloadWindow');
+    }
+}
+
+/**
  * Runs one audit cycle: resolves marketplace, syncs advisories, matches installed
  * extensions, logs to the reused output channel, and invokes the notifier.
  */
@@ -940,7 +1053,11 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
         // which auto mode removes again every time.
         // Revoked ids that the advisory feed does not list are checked against
         // the pkgscan engine scan, so a package like Ackee is flagged again.
+        const orgPolicy = await telemetry?.pullExtensionPolicy?.().catch(() => null);
+        const orgAllow = new Set((orgPolicy && orgPolicy.allow || []).map(id => String(id).toLowerCase()));
+        if (orgPolicy) await enforceOrgDenyList(orgPolicy, telemetry);
         const allow = readAllowlist(vscode);
+        for (const id of orgAllow) allow.add(id);
         const matched = entries.length > 0
             ? findMatchingAdvisories(allExtensions, entries, provenanceMap, editorRegistry)
             : [];

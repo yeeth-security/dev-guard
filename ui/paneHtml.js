@@ -144,6 +144,19 @@ function renderMarketplace(s) {
         <div class="hint">${hint}</div></div>`;
 }
 
+/** Workspace account field: lets the user sign in to pkgscan.dev via the external browser. */
+function renderAccount(s) {
+    const signedIn = Boolean(s.signedIn);
+    if (signedIn) {
+        return `<div class="field"><div class="field__row"><span class="field__label">Workspace</span><button type="button" id="signOut" class="link link--sm">Sign out</button></div>
+          <div class="field__value ok">Signed in to pkgscan.dev</div>
+          <div class="hint">Syncing installed extensions &amp; workspace policy</div></div>`;
+    }
+    return `<div class="field"><div class="field__row"><span class="field__label">Workspace</span><button type="button" id="signIn" class="link link--sm">Sign in ↗</button></div>
+      <div class="field__value">Not signed in</div>
+      <div class="hint">Sign in through your browser to sync workspace extension policy</div></div>`;
+}
+
 /** Setup card: stacked label-over-control blocks (works at any width). */
 function renderSetup(s, lastRun, hardening = []) {
     const mode = s.removalMode || 'auto';
@@ -155,6 +168,7 @@ function renderSetup(s, lastRun, hardening = []) {
         : `synced ${fmtClock(s.lastSyncAt)} · every 5 min`;
     // Mode sits above the Health check, and Marketplace proxy lives inside the Health check list.
     return `
+      ${renderAccount(s)}
       ${renderMarketplace(s)}
       <div class="field"><label class="field__label" for="mode">Mode</label>
         <select id="mode" class="select">${modeOptions}</select>

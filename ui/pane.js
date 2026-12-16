@@ -84,6 +84,8 @@ function createPane({
     onUnallowFile,
     getExtensionThreats,
     onRemoveExtension,
+    onSignIn,
+    onSignOut,
     telemetry
 }) {
     /** @type {vscode.WebviewView|null} */
@@ -218,6 +220,12 @@ function createPane({
             case 'pkgscan':
                 telemetry?.record('pkgscan_opened', { source: 'pane_header' });
                 openInEditor(vscode, PKGSCAN_URL);
+                break;
+            case 'signIn':
+                await onSignIn?.();
+                break;
+            case 'signOut':
+                await onSignOut?.();
                 break;
             case 'copy':
                 // Hash chips: copy the full SHA-256 and confirm in the status bar.

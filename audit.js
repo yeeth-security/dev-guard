@@ -21,6 +21,9 @@ const fs = require('fs');
 const path = require('path');
 const { DEFAULT_HISTORY_LIMIT, clampHistoryLimit } = require('./history');
 
+/** Detail on a one-time "install at your own risk" approval. Not an allowlist entry. */
+const ONE_TIME_ALLOW_DETAIL = 'unscanned · installed at own risk';
+
 const AUDIT_KEY = 'devGuard.auditLog';
 const SNAPSHOT_KEY = 'devGuard.installedSnapshot';
 const AUDIT_FILE = 'audit-log.json';
@@ -240,6 +243,7 @@ async function scanAfterInstall(monitor, audit, added) {
 }
 
 module.exports = {
+    ONE_TIME_ALLOW_DETAIL,
     AUDIT_KEY, SNAPSHOT_KEY, MAX_AUDIT, EXTENSION_LIST_SETTLE_MS,
     snapshotOf, diffSnapshots, revokedExtensionIds, createAuditLog, createSettledInstalledSync, scanAfterInstall
 };

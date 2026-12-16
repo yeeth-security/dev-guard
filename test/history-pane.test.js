@@ -190,6 +190,22 @@ test('renderPane custom marketplace shows the URL box and a host-mapping hint', 
     assert.ok(pending.includes('Enter your gallery URL to apply'));
 });
 
+test('one-time unscanned install is labeled Allowed once', () => {
+    const parts = renderParts({
+        status: {},
+        runs: [],
+        audit: [
+            { at: 2, type: 'allowed', id: 'ok.ext' },
+            { at: 1, type: 'allowed', id: 'redhat.java', version: '1.59.0', detail: 'unscanned · installed at own risk' }
+        ],
+        allowlist: ['ok.ext']
+    });
+    assert.match(parts.audit, /evt__type warn">Allowed</);
+    assert.match(parts.audit, /evt__type warn">Allowed once</);
+    assert.ok(parts.audit.includes('redhat.java@1.59.0 · unscanned · installed at own risk'));
+    assert.equal((parts.audit.match(/data-unallow=/g) || []).length, 1, 'only the allowlisted id can be revoked');
+});
+
 test('renderParts keys every fragment by a DOM id present in the full page', () => {
     const fileHash = 'c'.repeat(64);
     const fileLabel = `.vscode/env-setup.js (${fileHash})`;
