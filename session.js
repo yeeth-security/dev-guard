@@ -12,6 +12,9 @@ const crypto = require('crypto');
 const { SESSION_KEY, SESSION_SECRET_KEY, parseAuthCallbackQuery } = require('./orgPolicy');
 
 const PENDING_SIGN_IN_KEY = 'devGuard.pendingSignIn';
+// Bumped in secret storage on every Sign out, so a sign-in finishing in another
+// window can see it. This window's counter does not cross process boundaries.
+const SIGN_OUT_GENERATION_KEY = 'devGuard.signOutGeneration';
 // Long enough to create an account in the browser. pkgscan's code itself expires sooner.
 const PENDING_SIGN_IN_TTL_MS = 15 * 60 * 1000;
 
@@ -83,6 +86,15 @@ function createSession({ secrets, exchangeCode, revoke, onDidChange, now = Date.
         }
     }
 
+    async function readSignOutGeneration() {
+        try {
+            const parsed = Number.parseInt(await secrets.get(SIGN_OUT_GENERATION_KEY), 10);
+            return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+        } catch (_error) {
+            return 0;
+        }
+    }
+
     /** Starts a sign-in any window can finish. A newer one replaces it. Returns the CSRF state. */
     function beginSignIn() {
         return serial(async () => {
@@ -99,14 +111,19 @@ function createSession({ secrets, exchangeCode, revoke, onDidChange, now = Date.
      */
     async function completeSignIn(query) {
         const signOutsBefore = signOutRequests;
+        const generationBefore = await readSignOutGeneration();
         const state = await readPendingState();
         const parsed = parseAuthCallbackQuery(query, state);
         if (!parsed.ok) return { status: 'invalid', reason: parsed.reason };
         const issued = await exchangeCode(parsed.code, state);
+        const signedOut = async () => signOutRequests !== signOutsBefore
+            || await readSignOutGeneration() !== generationBefore;
         // Another completion may have stored this same key and cleared the pending
         // sign-in. That key was kept: adopt it. Revoking it would sign the user out
-        // of the session the other callback just saved.
+        // of the session the other callback just saved. A sign-out is not that:
+        // adopting the key would undo it.
         const adoptKept = async () => {
+            if (await signedOut()) return null;
             let stored = '';
             try { stored = validKey(await secrets.get(SESSION_SECRET_KEY)); }
             catch { return null; }
@@ -117,8 +134,8 @@ function createSession({ secrets, exchangeCode, revoke, onDidChange, now = Date.
             return { status: 'signed_in', previous };
         };
         const result = await serial(async () => {
-            // A sign-out in this window, or a newer Sign in click or sign-out in any window, replaced this attempt.
-            if (signOutRequests !== signOutsBefore || await readPendingState() !== state) {
+            // A sign-out in any window, or a newer Sign in click, replaced this attempt.
+            if (await signedOut() || await readPendingState() !== state) {
                 return await adoptKept() || { status: 'abandoned' };
             }
             if (!issued) return { status: 'refused' };
@@ -128,13 +145,18 @@ function createSession({ secrets, exchangeCode, revoke, onDidChange, now = Date.
             } catch (_error) {
                 return await adoptKept() || { status: 'not_saved', previous };
             }
-            if (signOutRequests !== signOutsBefore) {
-                // Sign out was clicked during the store. Secret storage has no
-                // compare-and-set, so other windows may see this key until the delete lands.
-                await quietly(secrets.delete(SESSION_SECRET_KEY));
+            if (await signedOut()) {
+                // Sign out won while the key was being stored. The write can land
+                // after a newer sign-in, so only this attempt's key is removed.
+                try {
+                    if (validKey(await secrets.get(SESSION_SECRET_KEY)) === issued) {
+                        await secrets.delete(SESSION_SECRET_KEY);
+                    }
+                } catch (_error) { /* a newer key stays */ }
                 return { status: 'abandoned' };
             }
-            if (await readPendingState() === state) await quietly(secrets.delete(PENDING_SIGN_IN_KEY));
+            if (await readPendingState() !== state) return await adoptKept() || { status: 'abandoned' };
+            await quietly(secrets.delete(PENDING_SIGN_IN_KEY));
             set(issued);
             return { status: 'signed_in', previous };
         });
@@ -152,7 +174,13 @@ function createSession({ secrets, exchangeCode, revoke, onDidChange, now = Date.
      */
     async function signOut() {
         signOutRequests++;
+        // Publish the sign-out before this window's queue runs, so another
+        // window already inside secrets.store can see it and drop the key.
+        const bump = readSignOutGeneration()
+            .then(current => secrets.store(SIGN_OUT_GENERATION_KEY, String(current + 1)))
+            .catch(() => {});
         const keys = await serial(async () => {
+            await bump;
             let stored = '';
             try {
                 stored = validKey(await secrets.get(SESSION_SECRET_KEY));

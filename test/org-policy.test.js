@@ -450,12 +450,13 @@ test('telemetry flush omits the session key and extensions when the key is empty
     const oneMore = { ...truncated, extensions: fullRows.slice(0, kept + 1) };
     assert.ok(JSON.stringify(oneMore).length > MAX_INVENTORY_JSON);
 
-    // The prefix is not the whole list. The next post sends the inventory again.
+    // The same full list is not posted again. Repeating the prefix would not
+    // deliver the rows that did not fit.
     telemetry.record('audit_completed', { trigger: 'manual' });
     await telemetry.flush();
-    const resent = requests[requests.length - 1].body;
-    assert.equal(resent.inventoryTruncated, true);
-    assert.deepEqual(resent.extensions, truncated.extensions);
+    const repeated = requests[requests.length - 1].body;
+    assert.equal('extensions' in repeated, false);
+    assert.equal('inventoryTruncated' in repeated, false);
     bigInventory = null;
 
     // Events queued while a flush is waiting are sent by that flush, not dropped.
@@ -717,6 +718,19 @@ test('audit cycle uninstalls workspace-denied extension and skips an advisory th
         await h.scan('change', signedInChange);
         assert.ok(events.some(e => e.name === 'audit_completed'));
         assert.equal(heartbeats.length, 0);
+
+        // A signed-in startup posts the list even when today's heartbeat already ran.
+        // A signed-in poll stays on the heartbeat.
+        heartbeats.length = 0;
+        events.length = 0;
+        await h.scan('startup', signedInChange);
+        assert.ok(events.some(e => e.name === 'audit_completed'));
+        assert.equal(heartbeats.length, 0);
+        heartbeats.length = 0;
+        events.length = 0;
+        await h.scan('poll', signedInChange);
+        assert.equal(events.some(e => e.name === 'audit_completed'), false);
+        assert.ok(heartbeats.includes('audit_completed'));
 
         // A deny-list extension that also matches an advisory is uninstalled once.
         h.state.removalMode = 'auto';
@@ -1198,6 +1212,8 @@ test('a failed inventory post is retried on the flush timer', async t => {
     const { createTelemetry } = requireWithStubs({ vscode: vscodeStub }, () => require('../telemetry'));
     const posts = [];
     let postOk = false;
+    let holdPost = false;
+    let releasePost = () => {};
     const telemetry = createTelemetry({
         globalState: { get: () => undefined, update: async () => {} }
     }, {
@@ -1207,6 +1223,7 @@ test('a failed inventory post is retried on the flush timer', async t => {
         getInstalledExtensions: () => [{ id: 'good.ext', packageJSON: { version: '1.0.0' } }],
         fetchImpl: async (_url, init) => {
             posts.push(JSON.parse(init.body));
+            if (holdPost) await new Promise(resolve => { releasePost = resolve; });
             return { ok: postOk, status: postOk ? 200 : 503 };
         }
     });
@@ -1222,6 +1239,47 @@ test('a failed inventory post is retried on the flush timer', async t => {
     t.mock.timers.tick(2000);
     await settle();
     assert.equal(posts.length, 2, 'an accepted inventory is not posted again');
+
+    // A refused post waits 2s, then 4s. A new event during the wait does not skip it.
+    postOk = false;
+    telemetry.record('audit_completed', { trigger: 'manual' });
+    await telemetry.flush();
+    const failedAt = posts.length;
+    telemetry.record('audit_completed', { trigger: 'manual' });
+    t.mock.timers.tick(1999);
+    await settle();
+    assert.equal(posts.length, failedAt);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(posts.length, failedAt + 1);
+    t.mock.timers.tick(3999);
+    await settle();
+    assert.equal(posts.length, failedAt + 1, 'the second retry waits 4s');
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(posts.length, failedAt + 2);
+
+    // The failure above armed an 8s retry. Let it succeed so the next failure starts at 2s.
+    postOk = true;
+    t.mock.timers.tick(8000);
+    await settle();
+    postOk = false;
+    telemetry.record('audit_completed', { trigger: 'manual' });
+    await telemetry.flush();
+    holdPost = true;
+    t.mock.timers.tick(2000);
+    await settle();
+    telemetry.record('audit_completed', { trigger: 'manual' });
+    const duringFlight = posts.length;
+    releasePost();
+    holdPost = false;
+    await settle();
+    t.mock.timers.tick(2000);
+    await settle();
+    assert.equal(posts.length, duringFlight, 'a timer armed during the post does not shorten the backoff');
+    t.mock.timers.tick(2000);
+    await settle();
+    assert.equal(posts.length, duringFlight + 1);
     telemetry.dispose();
 });
 
@@ -1420,6 +1478,77 @@ test('a sign-out clicked while the new key is being stored leaves no window sign
     assert.equal(secrets.values.has(SESSION_SECRET_KEY), false);
     // This window never switched to the abandoned key, so it never scanned with it.
     assert.deepEqual(changes, []);
+    assert.deepEqual(revoked, [NEW_KEY]);
+});
+
+test('a sign-out in another window drops a key stored after that sign-out', async () => {
+    let releaseStore = () => {};
+    const { secrets, session, revoked } = sessionHarness({
+        store: realStore => async (key, value) => {
+            if (key === SESSION_SECRET_KEY) await new Promise(resolve => { releaseStore = resolve; });
+            return realStore(key, value);
+        }
+    });
+    const other = createSession({
+        secrets,
+        exchangeCode: async () => NEW_KEY,
+        revoke: async key => { revoked.push(key); return true; },
+        onDidChange: () => {}
+    });
+    const state = await session.beginSignIn();
+    const completing = session.completeSignIn(`code=${SIGN_IN_CODE}&state=${state}`);
+    await settle();
+    const signingOut = other.signOut();
+    await settle();
+    releaseStore();
+    assert.equal((await completing).status, 'abandoned');
+    assert.equal(await signingOut, true);
+    await settle();
+    assert.equal(session.current(), '');
+    assert.equal(other.current(), '');
+    assert.equal(secrets.values.has(SESSION_SECRET_KEY), false);
+    assert.deepEqual(revoked, [NEW_KEY]);
+});
+
+test('a stalled sign-in store leaves a newer key that landed after it', async () => {
+    const NEWER_KEY = `dg_session_${'ee'.repeat(32)}`;
+    let releaseStore = () => {};
+    let plantNewer = false;
+    const { secrets, session, revoked } = sessionHarness({
+        store: realStore => async (key, value) => {
+            if (key === SESSION_SECRET_KEY && value === NEW_KEY) {
+                await new Promise(resolve => { releaseStore = resolve; });
+            }
+            await realStore(key, value);
+            if (key === SESSION_SECRET_KEY && value === NEW_KEY) plantNewer = true;
+        }
+    });
+    const realGet = secrets.get;
+    secrets.get = async key => {
+        if (plantNewer && key === SESSION_SECRET_KEY) {
+            plantNewer = false;
+            secrets.values.set(SESSION_SECRET_KEY, NEWER_KEY);
+            return NEWER_KEY;
+        }
+        return realGet(key);
+    };
+    const other = createSession({
+        secrets,
+        exchangeCode: async () => NEWER_KEY,
+        revoke: async key => { revoked.push(key); return true; },
+        onDidChange: () => {}
+    });
+    const state = await session.beginSignIn();
+    const completing = session.completeSignIn(`code=${SIGN_IN_CODE}&state=${state}`);
+    await settle();
+    const signingOut = other.signOut();
+    await settle();
+    releaseStore();
+    assert.equal((await completing).status, 'abandoned');
+    assert.equal(await signingOut, true);
+    await settle();
+    assert.equal(secrets.values.get(SESSION_SECRET_KEY), NEWER_KEY);
+    assert.equal(session.current(), NEWER_KEY);
     assert.deepEqual(revoked, [NEW_KEY]);
 });
 

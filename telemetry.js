@@ -12,9 +12,10 @@
  *   pkgscan.dev workspace, each flush also carries the session key and a hash
  *   of the editor's machine id, plus the installed extension list whenever it
  *   differs from the last full list pkgscan accepted, so the workspace can apply
- *   its allow/deny list. A truncated list is only part of that, so it is sent
- *   again. A post pkgscan did not accept is put back and retried on the next
- *   flush. That payload is sent even when
+ *   its allow/deny list. A list that does not fit is cut to the longest prefix
+ *   and marked truncated; that full list is not sent again until it changes.
+ *   A post pkgscan did not accept is put back and retried with exponential
+ *   backoff. That payload is sent even when
  *   usage telemetry is off, until the user signs out: the allow/deny list
  *   cannot be applied without it. With telemetry off, a signed-in window posts
  *   it, with no events, only when an event would have been sent. That post
@@ -64,6 +65,8 @@ const MAX_PROPS = 12;
 const FLUSH_TIMEOUT_MS = 5000;
 const DEFAULT_AUTO_FLUSH_MS = 2000;
 const DEFAULT_ONCE_TTL_MS = 24 * 60 * 60 * 1000;
+// A refused post waits 2s, then 4s, and so on, up to five minutes.
+const RETRY_MAX_MS = 5 * 60 * 1000;
 // 80KB stays under the server's 96KB body limit.
 const MAX_INVENTORY_JSON = 80 * 1024;
 
@@ -176,10 +179,12 @@ function createTelemetry(context, options = {}) {
     let disposed = false;
     // Set when telemetry is off but a signed-in workspace still needs the next post.
     let workspaceSyncDue = false;
-    // Digest of the session key and the extension rows pkgscan last accepted.
-    // A truncated post stores the prefix it sent, which is not the full list,
-    // so the next flush sends the inventory again.
+    // Digest of the session key and the full extension list pkgscan last accepted.
+    // A truncated post still counts. Resending its prefix would not deliver the
+    // rows that did not fit, so the same full list waits until it changes.
     let acceptedInventory = null;
+    // Failures in a row. A success resets it, and the next retry waits longer.
+    let failedFlushes = 0;
     // Loaded lazily. null after sign-out so a slow globalState delete cannot restore it.
     let policyCacheLoaded = false;
     let policyCache = null;
@@ -195,13 +200,33 @@ function createTelemetry(context, options = {}) {
         }
     }
 
-    function scheduleAutoFlush() {
-        if (autoFlushMs <= 0 || autoFlushTimer) return;
+    function armFlush(delayMs) {
+        if (autoFlushTimer) {
+            clearTimeout(autoFlushTimer);
+            autoFlushTimer = null;
+        }
         autoFlushTimer = setTimeout(() => {
             autoFlushTimer = null;
             void flush();
-        }, autoFlushMs);
+        }, delayMs);
         if (typeof autoFlushTimer.unref === 'function') autoFlushTimer.unref();
+    }
+
+    function scheduleFlush(delayMs) {
+        if (delayMs <= 0 || autoFlushTimer) return;
+        armFlush(delayMs);
+    }
+
+    function scheduleAutoFlush() {
+        scheduleFlush(autoFlushMs);
+    }
+
+    // A record() during the failed post arms the short debounce. Replace it.
+    function scheduleRetry() {
+        const delay = Math.min(autoFlushMs * 2 ** Math.min(failedFlushes, 8), RETRY_MAX_MS);
+        if (delay <= 0) return;
+        failedFlushes++;
+        armFlush(delay);
     }
 
     /**
@@ -290,13 +315,13 @@ function createTelemetry(context, options = {}) {
             payload.sessionKey = sessionKey;
             if (fingerprint) payload.fingerprint = fingerprint;
         }
-        let sentDigest = null;
+        let acceptDigest = null;
         try {
             const rows = sessionKey ? readInventory() : null;
             const digest = rows && inventoryDigest(sessionKey, rows);
             // pkgscan keeps the last list it accepted when `extensions` is omitted.
-            // Compare against the full list. A stored prefix digest does not match,
-            // so a list that had to be cut is sent again.
+            // Remember the full list. A cut prefix is flagged with inventoryTruncated;
+            // posting that prefix again would not send the rows that did not fit.
             if (digest && digest !== acceptedInventory) {
                 payload.extensions = rows;
                 if (JSON.stringify(payload).length > MAX_INVENTORY_JSON) {
@@ -311,7 +336,7 @@ function createTelemetry(context, options = {}) {
                     }
                     payload.extensions = rows.slice(0, kept);
                 }
-                sentDigest = inventoryDigest(sessionKey, payload.extensions);
+                acceptDigest = digest;
             }
             const response = await request(endpoint, {
                 method: 'POST',
@@ -322,9 +347,7 @@ function createTelemetry(context, options = {}) {
                 console.warn(`Telemetry request failed: ${response.status}`);
                 return false;
             }
-            // Remember the rows that were sent. The prefix of a cut list is not
-            // the full inventory, so the next flush sends it again.
-            if (sentDigest) acceptedInventory = sentDigest;
+            if (acceptDigest) acceptedInventory = acceptDigest;
             return true;
         } catch (error) {
             if (!disposed) {
@@ -366,6 +389,7 @@ function createTelemetry(context, options = {}) {
                 const events = isEnabled() ? queue.splice(0, MAX_QUEUE) : [];
                 if (events.length === 0 && !hasSessionKey()) continue;
                 const accepted = await postBatch(events);
+                if (accepted) failedFlushes = 0;
                 if (accepted || disposed) continue;
                 // The batch left the queue before pkgscan answered. Put it back.
                 // A signed-in post with no events still has to be retried: that
@@ -376,7 +400,9 @@ function createTelemetry(context, options = {}) {
             } while (!disposed && queue.length > 0 && isEnabled());
         })().finally(() => {
             flushPromise = null;
-            if (!disposed && (workspaceSyncDue || (queue.length > 0 && isEnabled()))) scheduleAutoFlush();
+            if (disposed) return;
+            if (workspaceSyncDue) scheduleRetry();
+            else if (queue.length > 0 && isEnabled()) scheduleAutoFlush();
         });
         return flushPromise;
     }

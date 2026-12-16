@@ -1174,14 +1174,15 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
 
         // Avoid blasting identical clean poll events every 5 minutes (288x/day per open window).
         // Always record immediately when findings exist, when the feed is stale, or on manual/install checks;
-        // for clean background/startup polls, record at most once per 24h heartbeat.
-        // A signed-in `change` records now: the request carries the installed
-        // list, and a signed-in workspace should not see a day-old one.
-        // Signed-out changes stay on the daily heartbeat.
-        const changeWhileSignedIn = trigger === 'change'
-            && typeof telemetry?.hasSessionKey === 'function'
-            && telemetry.hasSessionKey();
-        if (found.length > 0 || stale || trigger === 'manual' || trigger === 'install' || changeWhileSignedIn || trigger === 'unallow') {
+        // for clean background polls, record at most once per 24h heartbeat.
+        // A signed-in startup or extension-list change records now. The post carries
+        // the installed list, including extensions added while the editor was closed.
+        // A signed-in poll stays on the daily heartbeat: an install while this
+        // editor is open arrives as `change`. Signed-out startups and changes
+        // stay on the heartbeat too.
+        const signedIn = typeof telemetry?.hasSessionKey === 'function' && telemetry.hasSessionKey();
+        const inventoryNow = signedIn && (trigger === 'change' || trigger === 'startup');
+        if (found.length > 0 || stale || trigger === 'manual' || trigger === 'install' || inventoryNow || trigger === 'unallow') {
             telemetry?.record('audit_completed', auditProps);
             telemetry?.record('poll_completed', pollProps);
         } else if (typeof telemetry?.recordOnce === 'function') {
