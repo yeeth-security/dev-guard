@@ -13,6 +13,7 @@ const {
     installedExtensionPayload
 } = require('../orgPolicy');
 const { createSession, PENDING_SIGN_IN_KEY, PENDING_SIGN_IN_TTL_MS } = require('../session');
+const { createHistoryStore } = require('../history');
 const { renderParts } = require('../ui/paneHtml');
 
 // Mirrors the request body cap in telemetry.js.
@@ -187,6 +188,26 @@ test('a marketplace deny does not remove the same extension from another marketp
     }));
     assert.equal(removals.length, 1);
     assert.equal(removals[0].registry, 'cursor-marketplace');
+});
+
+test('an openvsx deny removes a Cursor gallery install and leaves a VS Marketplace install and a sideload', () => {
+    const ext = { id: 'shared.ext', packageJSON: { version: '1.0.0' } };
+    const policy = parseExtensionPolicy({
+        extensionPolicy: { deny: [{ id: 'shared.ext', registry: 'openvsx' }], allow: [], remove: [] }
+    });
+    const removed = policyRemovals([ext], policy, {
+        provenance: new Map([['shared.ext', { source: 'gallery' }]]),
+        editorRegistry: 'cursor-marketplace'
+    });
+    assert.deepEqual(removed.map(item => item.id), ['shared.ext']);
+    assert.deepEqual(policyRemovals([ext], policy, {
+        provenance: new Map([['shared.ext', { source: 'gallery' }]]),
+        editorRegistry: 'vscode-marketplace'
+    }), []);
+    assert.deepEqual(policyRemovals([ext], policy, {
+        provenance: new Map([['shared.ext', { source: 'vsix' }]]),
+        editorRegistry: 'cursor-marketplace'
+    }), []);
 });
 
 test('installed payload keeps id, version, enablement, install date, hash, and source', () => {
@@ -529,6 +550,7 @@ function loadAuditHarness({ extensions, policy, advisories = [], removalMode = '
     const state = { removalMode, allowlist, policy, advisoryEntries: advisories, syncThrows: false };
     const uninstalled = [];
     const warnings = [];
+    const toasts = [];
     const output = [];
     const fakeVscode = {
         extensions: { all: extensions },
@@ -542,7 +564,7 @@ function loadAuditHarness({ extensions, policy, advisories = [], removalMode = '
             })
         },
         window: {
-            showErrorMessage: () => new Promise(() => {}),
+            showErrorMessage: msg => { toasts.push(msg); return new Promise(() => {}); },
             showInformationMessage: () => Promise.resolve(undefined),
             // Never resolves, like a toast the user has not closed. The scan must go on.
             showWarningMessage: msg => { warnings.push(msg); return new Promise(() => {}); }
@@ -598,14 +620,14 @@ function loadAuditHarness({ extensions, policy, advisories = [], removalMode = '
     const auditEvents = [];
     const audit = { record: event => auditEvents.push(event) };
     return {
-        state, vscode: fakeVscode, tmpDir, uninstalled, warnings, output, events, auditEvents,
+        state, vscode: fakeVscode, context, tmpDir, uninstalled, warnings, toasts, output, events, auditEvents,
         setAdvisories(entries) {
             state.advisoryEntries = entries;
             fs.rmSync(path.join(tmpDir, '.pkgscan-advisories-cache.json'), { force: true });
         },
-        scan(trigger = 'manual', withTelemetry = telemetry, hooks = {}) {
+        scan(trigger = 'manual', withTelemetry = telemetry, hooks = {}, history = null) {
             const channel = { show() {}, appendLine: line => output.push(line) };
-            return checkAndReportMaliciousExtensions(context, withTelemetry, channel, trigger, null, audit, hooks);
+            return checkAndReportMaliciousExtensions(context, withTelemetry, channel, trigger, history, audit, hooks);
         },
         dispose() {
             fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -848,6 +870,58 @@ test('an advisory override applies only to installs from the marketplace its all
         h.uninstalled.length = 0;
         await h.scan();
         assert.deepEqual(h.uninstalled, []);
+
+        // Cursor's gallery is an Open VSX mirror, so the openvsx override covers it.
+        h.vscode.extensions.all[0].registry = 'cursor-marketplace';
+        h.state.policy = workspaceAllow({ id: 'shared.ext', registry: 'openvsx', advisoryOverrides: ['adv-1'] });
+        h.uninstalled.length = 0;
+        await h.scan();
+        assert.deepEqual(h.uninstalled, []);
+    } finally {
+        h.dispose();
+    }
+});
+
+test('a workspace deny is counted on the scan, and the next scan asks for a reload', async () => {
+    // A previous test in this file can leave a reload toast open in notifier.js.
+    delete require.cache[require.resolve('../notifier')];
+    delete require.cache[require.resolve('../extension')];
+    const h = loadAuditHarness({
+        extensions: [{ id: 'Denied.Ext', packageJSON: { version: '1.0.0' } }],
+        policy: parseExtensionPolicy({ extensionPolicy: { deny: ['denied.ext'], allow: [], remove: [] } }),
+        // A feed that does not match this extension used to record the scan as clear.
+        advisories: [{ id: 'adv-other', extensionId: 'other.ext', version: '*', severity: 'high', title: 'other', registry: null }],
+        removalMode: 'warn'
+    });
+    const history = createHistoryStore(h.context);
+    try {
+        await h.scan('manual', undefined, {}, history);
+        const run = history.listRuns()[0];
+        assert.equal(run.removed, 1);
+        assert.equal(run.findings, 0);
+        assert.equal(h.toasts.length, 0);
+        assert.match(h.warnings[0], /workspace deny list/);
+
+        const parts = renderParts({ status: { pendingReload: 0 }, runs: history.listRuns(), audit: [], allowlist: [] });
+        assert.match(parts.hero, /1 threat removed/);
+        assert.match(parts.runs, /1 removed/);
+        assert.equal(parts.runs.includes('>clear<'), false);
+
+        // An empty feed still records the deny-list uninstall. The pane would otherwise stay on "Not scanned yet".
+        h.setAdvisories([]);
+        await h.scan('manual', undefined, {}, history);
+        assert.equal(history.listRuns()[0].removed, 1);
+        assert.equal(h.toasts.length, 0);
+
+        // The extension is gone. The next scan shows the reload notice, including when the feed is empty.
+        h.vscode.extensions.all = [];
+        h.setAdvisories([]);
+        await h.scan('manual', undefined, {}, history);
+        assert.equal(h.toasts.length, 1);
+        assert.match(h.toasts[0], /workspace deny list/);
+        assert.match(h.toasts[0], /Denied\.Ext/);
+        assert.match(h.toasts[0], /Reload the window/);
+        assert.equal(/allowlist/.test(h.toasts[0]), false);
     } finally {
         h.dispose();
     }

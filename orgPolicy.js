@@ -171,7 +171,11 @@ function installedRegistry(ext, provenance, editorRegistry) {
 }
 
 function entryApplies(entry, id, registry) {
-    return entry.id === id && (entry.registry === 'all' || entry.registry === registry);
+    if (entry.id !== id) return false;
+    if (entry.registry === 'all' || entry.registry === registry) return true;
+    // Cursor's gallery is an Open VSX mirror. Same rule as advisory matching:
+    // an openvsx allow, deny, or advisory override also covers that install.
+    return registry === 'cursor-marketplace' && entry.registry === 'openvsx';
 }
 
 /**

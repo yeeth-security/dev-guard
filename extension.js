@@ -747,9 +747,12 @@ const REMOVAL_DETAIL = { auto: 'auto', manual: 'on request', policy: 'workspace 
  */
 function noteExtensionRemoved(history, audit, items, action) {
     for (const item of items) removedThisSession.add(String(item.extension.id || '').toLowerCase());
-    if (action === 'auto' && items.length > 0) {
+    if ((action === 'auto' || action === 'policy') && items.length > 0) {
         const first = items[0];
         pendingReloadNotice = {
+            reason: action,
+            // Policy already showed its own warning this scan. The reminder waits for the next one.
+            fresh: action === 'policy',
             names: items.map(f => `'${(f.extension.packageJSON && f.extension.packageJSON.displayName) || f.extension.id}'`).join(', '),
             reportUrl: (items.find(f => f.advisory && f.advisory.permalink) || {}).advisory?.permalink || null,
             extensionId: first.extension.id,
@@ -1157,13 +1160,35 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
             forgetExtensionsInLedger(context, freshEngineFlags);
             for (const id of freshEngineFlags) forgetReportedFindings(id);
         }
+        // Advisory removals and deny-list removals share one scan row. A deny-list
+        // uninstall with an empty feed still has to be recorded, or the pane stays
+        // on "Not scanned yet" and the row never shows the removal.
+        const recordScan = advisoryRemoved => {
+            if (!history) return;
+            const inventory = hashExtensions(allExtensions, provenanceMap);
+            history.recordRun({
+                at: startedAt,
+                trigger,
+                registry: editorRegistry,
+                installed: inventory.length,
+                findings: found.length,
+                fileFindings: latestFileThreats.length,
+                details: describeThreats({ found, fileThreats: latestFileThreats, removedIds: removedThisSession }),
+                removed: (advisoryRemoved || 0) + policyRemoved.size,
+                advisoryCount: entries.length,
+                advisoryHash: hashAdvisorySet(entries),
+                inventoryHash: hashInventory(inventory),
+                source,
+                stale: Boolean(stale)
+            }, inventory);
+        };
+
         if (entries.length === 0 && found.length === 0) {
             telemetry?.record('audit_error', { trigger, kind: 'no_advisory_data' });
             // The removed extension is no longer in the feed match, but the
             // reload still has not happened. Show that toast again.
-            if (removalMode === 'auto' && pendingReloadNotice) {
-                remindPendingReload(vscode, telemetry, pendingReloadNotice);
-            }
+            if (pendingReloadNotice) remindPendingReload(vscode, telemetry, pendingReloadNotice);
+            if (policyRemoved.size > 0) recordScan(0);
             return pkgscan.state;
         }
         const skipped = matched.length - found.length;
@@ -1237,9 +1262,7 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
                 noteExtensionRemoved(history, audit, items, action);
             }
         });
-        if (removalMode === 'auto' && pendingReloadNotice) {
-            remindPendingReload(vscode, telemetry, pendingReloadNotice);
-        }
+        if (pendingReloadNotice) remindPendingReload(vscode, telemetry, pendingReloadNotice);
 
         // Still-installed findings stay actionable in Extension threats.
         // Auto-removed ones were just added to removedThisSession, so they drop off.
@@ -1250,25 +1273,7 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
 
         // Record this run for the dashboard. Hashes let the user verify later
         // exactly which extensions and which advisory set were compared.
-        if (history) {
-            const inventory = hashExtensions(allExtensions, provenanceMap);
-            history.recordRun({
-                at: startedAt,
-                trigger,
-                registry: editorRegistry,
-                installed: inventory.length,
-                findings: found.length,
-                fileFindings: latestFileThreats.length,
-                // What was found, so the Scan log can name it (not just count it).
-                details: describeThreats({ found, fileThreats: latestFileThreats, removedIds: removedThisSession }),
-                removed: result.removed || 0,
-                advisoryCount: entries.length,
-                advisoryHash: hashAdvisorySet(entries),
-                inventoryHash: hashInventory(inventory),
-                source,
-                stale: Boolean(stale)
-            }, inventory);
-        }
+        recordScan(result.removed || 0);
         // `flaggedIds` lets the post-install scan write "clear" or "flagged"
         // into the audit log for the extension that was just installed.
         // `startedAt` timestamps that entry before any removal this cycle made.

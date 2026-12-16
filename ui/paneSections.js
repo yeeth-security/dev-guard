@@ -58,7 +58,7 @@ function runSummary(r) {
     if (r.removed > 0) parts.push(`<span class="ok">${fmtNum(r.removed)} removed</span>`);
     if (open > 0) parts.push(`<span class="bad">${fmtNum(open)} found</span>`);
     if (fileFindings > 0) parts.push(`<span class="bad">${fmtNum(fileFindings)} file threat${fileFindings === 1 ? '' : 's'}</span>`);
-    if (!r.findings && !fileFindings) parts.push('<span class="ok">clear</span>');
+    if (!r.findings && !fileFindings && !(r.removed > 0)) parts.push('<span class="ok">clear</span>');
     if (r.stale) parts.push('<span class="warn">stale feed</span>');
     return parts.join(' · ');
 }
