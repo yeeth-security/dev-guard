@@ -80,6 +80,23 @@ test('auth URI callback is refused when this window started no sign-in', () => {
     }
 });
 
+test('an unknown policy registry is dropped and open-vsx is normalized', () => {
+    const policy = parseExtensionPolicy({
+        extensionPolicy: {
+            allow: [{ id: 'ok.ext', registry: 'open-vsx' }, { id: 'wide.ext', registry: 'nope' }],
+            deny: [{ id: 'bad.ext', registry: 'not-a-registry' }, { id: 'any.ext' }],
+            remove: []
+        }
+    });
+    assert.deepEqual(policy.allow, [{ id: 'ok.ext', registry: 'openvsx' }]);
+    assert.deepEqual(policy.deny, [{ id: 'any.ext', registry: 'all' }]);
+    const removals = policyRemovals(
+        [{ id: 'ok.ext', registry: 'openvsx' }, { id: 'wide.ext', registry: 'vscode-marketplace' }],
+        policy
+    );
+    assert.deepEqual(removals.map(ext => ext.id), []);
+});
+
 test('a malformed policy body yields empty lists instead of throwing', () => {
     assert.equal(parseExtensionPolicy(null), null);
     assert.equal(parseExtensionPolicy({ extensionPolicy: 'deny-all' }), null);
@@ -177,7 +194,7 @@ test('installed payload includes every extension past the old 200 row cap', () =
     assert.equal(installedExtensionPayload(extensions).length, 201);
 });
 
-test('telemetry flush omits seatToken and extensions when token is empty, and attaches them with GET policy when set', async () => {
+test('telemetry flush omits the session key and extensions when the key is empty, and attaches them with GET policy when set', async () => {
     const Module = require('module');
     const vscodeStub = {
         version: '1.145.1',
@@ -219,6 +236,9 @@ test('telemetry flush omits seatToken and extensions when token is empty, and at
     let holdPolicyGet = false;
     let releasePolicyGet = () => {};
     let policyGate = new Promise(resolve => { releasePolicyGet = resolve; });
+    let holdPost = false;
+    let releasePost = () => {};
+    let postGate = Promise.resolve();
     const sha = 'b'.repeat(64);
     let inventoryThrows = false;
     const telemetry = createTelemetry(context, {
@@ -239,6 +259,8 @@ test('telemetry flush omits seatToken and extensions when token is empty, and at
         },
         fetchImpl: async (url, init) => {
             if (init.method === 'GET' && holdPolicyGet) await policyGate;
+            if (init.method === 'POST' && holdPost) await postGate;
+            if (policyMode === 'throw') throw new Error('network');
             requests.push({ url, method: init.method, headers: init.headers, body: init.body ? JSON.parse(init.body) : null });
             if (init.method === 'GET') {
                 if (policyMode === 'denied') return { ok: false, status: 401, json: async () => ({}) };
@@ -259,7 +281,7 @@ test('telemetry flush omits seatToken and extensions when token is empty, and at
         }
     });
 
-    // Empty seat token: seatToken, fingerprint, and extensions are omitted, and GET policy does not fire.
+    // Empty session key: session key, fingerprint, and extensions are omitted, and GET policy does not fire.
     telemetry.record('audit_completed', { trigger: 'manual' });
     await telemetry.flush();
     assert.equal(requests.length, 1);
@@ -270,7 +292,7 @@ test('telemetry flush omits seatToken and extensions when token is empty, and at
     assert.equal(telemetry.hasSessionKey(), false);
     assert.equal(requests.length, 1);
 
-    // Non-empty seat token: POST includes seatToken + extensions (with sha256, source, enabled: true),
+    // Non-empty session key: POST includes sessionKey + extensions (with sha256, source, enabled: true),
     // and GET /policy sends Authorization: Bearer <token>.
     currentToken = sessionKey;
     telemetry.record('audit_completed', { trigger: 'manual' });
@@ -303,11 +325,11 @@ test('telemetry flush omits seatToken and extensions when token is empty, and at
     assert.deepEqual(policy, { status: 'ok', policy: expectedPolicy });
     assert.equal(telemetry.hasSessionKey(), true);
 
-    // A failed refresh reuses the last good policy for this seat.
+    // A failed refresh reuses the last good policy for this session key.
     policyMode = 'down';
     assert.deepEqual(await telemetry.pullExtensionPolicy(), { status: 'unavailable', policy: expectedPolicy });
 
-    // A 401 for a request that started before the key changed must not drop the new seat's cache.
+    // A 401 for a request that started before the key changed must not drop the new session's cache.
     policyMode = 'denied';
     holdPolicyGet = true;
     policyGate = new Promise(resolve => { releasePolicyGet = resolve; });
@@ -336,6 +358,37 @@ test('telemetry flush omits seatToken and extensions when token is empty, and at
     assert.equal(last.method, 'POST');
     assert.equal(last.body.sessionKey, sessionKey);
     assert.deepEqual(last.body.extensions, []);
+
+    // Events queued while a flush is waiting are sent by that flush, not dropped.
+    inventoryThrows = false;
+    holdPost = true;
+    postGate = new Promise(resolve => { releasePost = resolve; });
+    const postsBefore = requests.filter(r => r.method === 'POST').length;
+    telemetry.record('audit_completed', { trigger: 'manual' });
+    const firstFlush = telemetry.flush();
+    await new Promise(resolve => setImmediate(resolve));
+    telemetry.record('poll_completed', { trigger: 'manual' });
+    assert.equal(telemetry.flush(), firstFlush);
+    releasePost();
+    await firstFlush;
+    const posts = requests.filter(r => r.method === 'POST').slice(postsBefore);
+    assert.equal(posts.length, 2);
+    assert.equal(posts[0].body.events[0].name, 'audit_completed');
+    assert.equal(posts[1].body.events[0].name, 'poll_completed');
+    holdPost = false;
+
+    // A network error after the key changed must not apply the previous workspace's cache.
+    policyMode = 'ok';
+    currentToken = sessionKey;
+    await telemetry.pullExtensionPolicy();
+    policyMode = 'throw';
+    holdPolicyGet = true;
+    policyGate = new Promise(resolve => { releasePolicyGet = resolve; });
+    const failedRefresh = telemetry.pullExtensionPolicy();
+    await new Promise(resolve => setImmediate(resolve));
+    currentToken = otherSessionKey;
+    releasePolicyGet();
+    assert.deepEqual(await failedRefresh, { status: 'signed_out', policy: null });
 });
 
 test('audit cycle uninstalls workspace-denied extension and skips workspace-allowed advisory match', async () => {
@@ -346,6 +399,7 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devguard-org-policy-'));
     const uninstalled = [];
     const warnings = [];
+    let removalMode = 'warn';
     const fakeVscode = {
         extensions: {
             all: [
@@ -358,7 +412,7 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
         workspace: {
             getConfiguration: () => ({
                 get: (key, fallback) => {
-                    if (key === 'removalMode') return 'warn';
+                    if (key === 'removalMode') return removalMode;
                     if (key === 'allowlist') return ['Denied.Ext']; // local allowlist must NOT override workspace deny
                     return fallback;
                 }
@@ -515,6 +569,22 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
         await checkAndReportMaliciousExtensions(context, signedInChange, { show() {}, appendLine() {} }, 'change', null, audit);
         assert.ok(events.some(e => e.name === 'audit_completed'));
         assert.equal(heartbeats.length, 0);
+
+        // A deny-list extension that also matches an advisory is uninstalled once.
+        removalMode = 'auto';
+        fakeVscode.extensions.all.push({ id: 'Feed.And.Deny', packageJSON: { version: '4.0.0' } });
+        workspacePolicy.deny.push({ id: 'feed.and.deny', registry: 'all' });
+        advisoryEntries = [
+            { extensionId: 'feed.and.deny', version: '*', severity: 'critical', title: 'bad', registry: null }
+        ];
+        uninstalled.length = 0;
+        events.length = 0;
+        auditEvents.length = 0;
+        await checkAndReportMaliciousExtensions(context, signedInChange, { show() {}, appendLine() {} }, 'manual', null, audit);
+        assert.deepEqual(uninstalled, ['Denied.Ext', 'Feed.And.Deny']);
+        assert.equal(events.filter(e => e.name === 'auto_uninstalled').length, 0);
+        assert.equal(events.filter(e => e.name === 'malicious_found').length, 0);
+        assert.equal(auditEvents.filter(e => e.type === 'removed' && e.id === 'Feed.And.Deny').length, 1);
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

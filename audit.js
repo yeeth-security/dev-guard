@@ -140,7 +140,12 @@ function revokedExtensionIds(events, allowlist) {
     const allow = allowlist instanceof Set ? allowlist : new Set();
     const latest = new Map();
     const sorted = (Array.isArray(events) ? events : [])
-        .filter(event => event && (event.type === 'allowed' || event.type === 'unallowed' || event.type === 'blocked'))
+        .filter(event => event && (
+            event.type === 'unallowed'
+            || event.type === 'blocked'
+            // A one-time install approval is not an allowlist entry.
+            || (event.type === 'allowed' && event.detail !== ONE_TIME_ALLOW_DETAIL)
+        ))
         .sort((a, b) => (b.at || 0) - (a.at || 0));
     for (const event of sorted) {
         const id = String(event.id || '').toLowerCase();

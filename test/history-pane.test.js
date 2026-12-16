@@ -195,6 +195,7 @@ test('one-time unscanned install is labeled Allowed once', () => {
         status: {},
         runs: [],
         audit: [
+            { at: 3, type: 'allowed', id: 'ok.ext', version: '9.0.0', detail: 'unscanned · installed at own risk' },
             { at: 2, type: 'allowed', id: 'ok.ext' },
             { at: 1, type: 'allowed', id: 'redhat.java', version: '1.59.0', detail: 'unscanned · installed at own risk' }
         ],
@@ -204,6 +205,9 @@ test('one-time unscanned install is labeled Allowed once', () => {
     assert.match(parts.audit, /evt__type warn">Allowed once</);
     assert.ok(parts.audit.includes('redhat.java@1.59.0 · unscanned · installed at own risk'));
     assert.equal((parts.audit.match(/data-unallow=/g) || []).length, 1, 'only the allowlisted id can be revoked');
+    const onceAt = parts.audit.indexOf('Allowed once');
+    const onceRow = parts.audit.slice(onceAt, parts.audit.indexOf('<li', onceAt));
+    assert.equal(onceRow.includes('data-unallow'), false, 'a one-time approval is not revoked from the allowlist');
 });
 
 test('renderParts keys every fragment by a DOM id present in the full page', () => {

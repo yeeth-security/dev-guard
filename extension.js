@@ -27,8 +27,7 @@ const {
     buildSignInUrl,
     parseAuthCallbackQuery,
     policyRemovals,
-    extensionAllowedByWorkspace,
-    loadInstallTimes
+    extensionAllowedByWorkspace
 } = require('./orgPolicy');
 const {
     loadSyncState,
@@ -216,19 +215,20 @@ function activate(context) {
         getSessionKey: () => sessionKey,
         getInstalledExtensions: () => {
             const all = vscode.extensions.all || [];
-            const times = loadInstallTimes(context.extensionPath);
             const provenance = loadExtensionProvenance(all);
             const editorRegistry = resolveRegistry(context).registry;
             const hashed = new Map(
                 hashExtensions(all, provenance).map(row => [String(row.id).toLowerCase(), row])
             );
             return all.filter(ext => isStillOnDisk(ext)).map(ext => {
-                const meta = hashed.get(String(ext.id || '').toLowerCase());
+                const id = String(ext.id || '').toLowerCase();
+                const meta = hashed.get(id);
+                const prov = provenance.get(id);
                 const fromGallery = meta && meta.source === 'gallery';
                 return {
                     id: ext.id,
                     packageJSON: ext.packageJSON,
-                    installedAt: times.get(String(ext.id || '').toLowerCase()) || null,
+                    installedAt: (prov && prov.installedAt) || null,
                     sha256: meta && meta.hash,
                     source: meta && meta.source,
                     registry: fromGallery ? editorRegistry : null
@@ -282,7 +282,8 @@ function activate(context) {
     const clearRejectedSession = () => {
         sessionEpoch++;
         sessionKey = '';
-        pendingAuthState = '';
+        // Leave pendingAuthState. A 401 for the old key must not cancel a sign-in
+        // the user already started in the browser.
         try {
             const drop = context.secrets?.delete?.(SESSION_SECRET_KEY);
             if (drop && typeof drop.then === 'function') void drop.catch(() => {});
@@ -1114,7 +1115,7 @@ async function enforceOrgDenyList(policy, telemetry, history, audit, provenance,
         policy,
         { provenance, editorRegistry }
     );
-    if (targets.length === 0) return;
+    if (targets.length === 0) return [];
     const findings = targets.map(extension => ({
         extension,
         advisory: { severity: 'high', title: 'Denied by the workspace extension list' }
@@ -1147,6 +1148,7 @@ async function enforceOrgDenyList(policy, telemetry, history, audit, provenance,
             `DevGuard could not uninstall ${failed.length} extension${failed.length === 1 ? '' : 's'} on your workspace deny list.`
         );
     }
+    return removed.map(item => String(item.extension.id || '').toLowerCase());
 }
 
 /**
@@ -1184,12 +1186,15 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
         } else if (policyResult && (policyResult.status === 'ok' || policyResult.status === 'unavailable')) {
             orgPolicy = policyResult.policy || null;
         }
-        if (orgPolicy) {
-            await enforceOrgDenyList(
+        // Ids removed by the deny list this pass. The advisory match must not
+        // uninstall or warn about them again in the same scan.
+        const policyRemoved = new Set(orgPolicy
+            ? await enforceOrgDenyList(
                 orgPolicy, telemetry, history, audit, provenanceMap, editorRegistry,
                 (context.extension && context.extension.id) || 'yeeth.dev-guard'
-            );
-        }
+            )
+            : []);
+        const stillInstalled = allExtensions.filter(ext => !policyRemoved.has(String(ext && ext.id || '').toLowerCase()));
 
         const pkgscan = await getPkgscanAdvisories(context, { trigger, registry: queryRegistry, telemetry });
         const entries = pkgscan.entries;
@@ -1203,17 +1208,17 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
         // the pkgscan engine scan, so a package like Ackee is flagged again.
         const allow = readAllowlist(vscode);
         if (orgPolicy) {
-            for (const ext of allExtensions) {
+            for (const ext of stillInstalled) {
                 if (extensionAllowedByWorkspace(orgPolicy, ext, provenanceMap, editorRegistry)) {
                     allow.add(String(ext.id || '').toLowerCase());
                 }
             }
         }
         const matched = entries.length > 0
-            ? findMatchingAdvisories(allExtensions, entries, provenanceMap, editorRegistry)
+            ? findMatchingAdvisories(stillInstalled, entries, provenanceMap, editorRegistry)
             : [];
         const found = filterLiveFindings(matched, allow);
-        const freshEngineFlags = await appendRevokedEngineThreats(found, allExtensions, allow, editorRegistry, audit);
+        const freshEngineFlags = await appendRevokedEngineThreats(found, stillInstalled, allow, editorRegistry, audit);
         if (freshEngineFlags.length > 0) {
             forgetExtensionsInLedger(context, freshEngineFlags);
             for (const id of freshEngineFlags) forgetReportedFindings(id);

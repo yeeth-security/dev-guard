@@ -3,7 +3,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { snapshotOf, diffSnapshots, revokedExtensionIds, createAuditLog, createSettledInstalledSync, scanAfterInstall, MAX_AUDIT } = require('../audit');
+const { snapshotOf, diffSnapshots, revokedExtensionIds, createAuditLog, createSettledInstalledSync, scanAfterInstall, MAX_AUDIT, ONE_TIME_ALLOW_DETAIL } = require('../audit');
 
 function fakeContext() {
     const store = new Map();
@@ -28,6 +28,13 @@ test('revokedExtensionIds follows the newest allowlist event, not list order', (
     ];
     assert.deepEqual(revokedExtensionIds(events, new Set()), ['ackeeblockchain.tools-for-solidity']);
     assert.deepEqual(revokedExtensionIds(events, new Set(['ackeeblockchain.tools-for-solidity'])), []);
+
+    // A later "install at your own risk" approval is not an allowlist entry.
+    const withOnce = [
+        ...events,
+        { at: 5000, type: 'allowed', id: 'ackeeblockchain.tools-for-solidity', detail: ONE_TIME_ALLOW_DETAIL }
+    ];
+    assert.deepEqual(revokedExtensionIds(withOnce, new Set()), ['ackeeblockchain.tools-for-solidity']);
 });
 
 test('snapshotOf skips builtins and lower-cases ids', () => {

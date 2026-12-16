@@ -309,7 +309,7 @@ function renderAudit(events, allowlist, allowedFiles = [], quarantined = []) {
         // Threat type stays on the subject line. Restore / Revoke get the line under it.
         const detail = e.id && e.detail ? ` · ${esc(e.detail)}` : '';
         let action = '';
-        if (e.type === 'allowed' && allowed.has(e.id) && !seenAllowed.has(e.id)) {
+        if (e.type === 'allowed' && e.detail !== ONE_TIME_ALLOW_DETAIL && allowed.has(e.id) && !seenAllowed.has(e.id)) {
             seenAllowed.add(e.id);
             action = `<button type="button" class="link link--sm" data-unallow="${esc(e.id)}">Revoke</button>`;
         } else if (e.type === 'file_allowed') {

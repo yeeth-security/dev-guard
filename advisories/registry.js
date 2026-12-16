@@ -158,7 +158,7 @@ function resolveEditorGalleryUrl(env = {}) {
  * and targetPlatform.
  * @param {Array<any>} extensions List from `vscode.extensions.all`
  * @param {{readFileSync?: Function}} [options]
- * @returns {Map<string, {source: string, targetPlatform: string|null, uuid: string|null}>}
+ * @returns {Map<string, {source: string, targetPlatform: string|null, uuid: string|null, installedAt: string|null}>}
  */
 function loadExtensionProvenance(extensions, options = {}) {
     const read = options.readFileSync || fs.readFileSync;
@@ -190,10 +190,14 @@ function loadExtensionProvenance(extensions, options = {}) {
                     : null;
                 if (!id) continue;
                 const meta = (item && item.metadata) || {};
+                const installedTs = meta.installedTimestamp;
                 provenance.set(id, {
                     source: typeof meta.source === 'string' && meta.source ? meta.source.toLowerCase() : 'unknown',
                     targetPlatform: typeof meta.targetPlatform === 'string' ? meta.targetPlatform : null,
-                    uuid: (item.identifier && item.identifier.uuid) || meta.id || null
+                    uuid: (item.identifier && item.identifier.uuid) || meta.id || null,
+                    installedAt: typeof installedTs === 'number' && Number.isFinite(installedTs)
+                        ? new Date(installedTs).toISOString()
+                        : null
                 });
             }
         } catch (_error) {

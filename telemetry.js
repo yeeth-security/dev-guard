@@ -227,74 +227,87 @@ function createTelemetry(context, options = {}) {
         return true;
     }
 
+    async function postBatch(events) {
+        const sessionKey = readSessionKey();
+        const payload = {
+            v: 1, installId, sessionId,
+            extension: {
+                version: extensionPackage.version || 'unknown',
+                appName: vscodeApi.env.appName || 'unknown',
+                appHost: vscodeApi.env.appHost || 'unknown',
+                uiKind: vscodeApi.UIKind && vscodeApi.env.uiKind === vscodeApi.UIKind.Web ? 'web' : 'desktop',
+                vscodeVersion: vscodeApi.version || 'unknown',
+                os: os.platform()
+            },
+            events
+        };
+        if (sessionKey) {
+            payload.sessionKey = sessionKey;
+            if (fingerprint) payload.fingerprint = fingerprint;
+        }
+        const controller = new AbortController();
+        activeController = controller;
+        const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
+        if (typeof timer.unref === 'function') timer.unref();
+        try {
+            // Inventory is best-effort: a throw must not drop this batch or reject flush.
+            if (sessionKey) {
+                let installed = [];
+                if (typeof options.getInstalledExtensions === 'function') {
+                    try {
+                        installed = options.getInstalledExtensions();
+                    } catch (error) {
+                        console.warn('Could not read installed extensions:', error);
+                    }
+                }
+                payload.extensions = installedExtensionPayload(installed);
+                if (JSON.stringify(payload).length > MAX_INVENTORY_JSON) {
+                    payload.inventoryTruncated = true;
+                    while (
+                        payload.extensions.length > 0
+                        && JSON.stringify(payload).length > MAX_INVENTORY_JSON
+                    ) {
+                        payload.extensions.pop();
+                    }
+                }
+            }
+            const response = await fetchImpl(endpoint, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(payload),
+                signal: controller.signal
+            });
+            if (!response.ok) console.warn(`Telemetry request failed: ${response.status}`);
+        } catch (error) {
+            if (!disposed) {
+                console.warn('Telemetry request failed:', error && error.name ? error.name : error);
+            }
+        } finally {
+            clearTimeout(timer);
+            if (activeController === controller) activeController = null;
+        }
+    }
+
     function flush() {
-        if (autoFlushTimer) { clearTimeout(autoFlushTimer); autoFlushTimer = null; }
-        if (!isEnabled()) { queue.length = 0; return Promise.resolve(); }
+        if (!isEnabled()) {
+            queue.length = 0;
+            if (autoFlushTimer) { clearTimeout(autoFlushTimer); autoFlushTimer = null; }
+            return Promise.resolve();
+        }
+        // A flush already in flight drains events queued while it waits.
+        // Clearing the timer here would strand that batch until the next poll.
         if (flushPromise) return flushPromise;
+        if (autoFlushTimer) { clearTimeout(autoFlushTimer); autoFlushTimer = null; }
 
         flushPromise = (async () => {
-            if (queue.length === 0) return;
-
-            const events = queue.splice(0, MAX_QUEUE);
-            const sessionKey = readSessionKey();
-            const payload = {
-                v: 1, installId, sessionId,
-                extension: {
-                    version: extensionPackage.version || 'unknown',
-                    appName: vscodeApi.env.appName || 'unknown',
-                    appHost: vscodeApi.env.appHost || 'unknown',
-                    uiKind: vscodeApi.UIKind && vscodeApi.env.uiKind === vscodeApi.UIKind.Web ? 'web' : 'desktop',
-                    vscodeVersion: vscodeApi.version || 'unknown',
-                    os: os.platform()
-                },
-                events
-            };
-            if (sessionKey) {
-                payload.sessionKey = sessionKey;
-                if (fingerprint) payload.fingerprint = fingerprint;
+            while (queue.length > 0 && isEnabled()) {
+                const events = queue.splice(0, MAX_QUEUE);
+                await postBatch(events);
             }
-            const controller = new AbortController();
-            activeController = controller;
-            const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
-            if (typeof timer.unref === 'function') timer.unref();
-            try {
-                // Inventory is best-effort: a throw must not drop this batch or reject flush.
-                if (sessionKey) {
-                    let installed = [];
-                    if (typeof options.getInstalledExtensions === 'function') {
-                        try {
-                            installed = options.getInstalledExtensions();
-                        } catch (error) {
-                            console.warn('Could not read installed extensions:', error);
-                        }
-                    }
-                    payload.extensions = installedExtensionPayload(installed);
-                    if (JSON.stringify(payload).length > MAX_INVENTORY_JSON) {
-                        payload.inventoryTruncated = true;
-                        while (
-                            payload.extensions.length > 0
-                            && JSON.stringify(payload).length > MAX_INVENTORY_JSON
-                        ) {
-                            payload.extensions.pop();
-                        }
-                    }
-                }
-                const response = await fetchImpl(endpoint, {
-                    method: 'POST',
-                    headers: { 'content-type': 'application/json' },
-                    body: JSON.stringify(payload),
-                    signal: controller.signal
-                });
-                if (!response.ok) console.warn(`Telemetry request failed: ${response.status}`);
-            } catch (error) {
-                if (!disposed) {
-                    console.warn('Telemetry request failed:', error && error.name ? error.name : error);
-                }
-            } finally {
-                clearTimeout(timer);
-                if (activeController === controller) activeController = null;
-            }
-        })().finally(() => { flushPromise = null; });
+        })().finally(() => {
+            flushPromise = null;
+            if (!disposed && queue.length > 0 && isEnabled()) scheduleAutoFlush();
+        });
         return flushPromise;
     }
 
@@ -402,6 +415,9 @@ function createTelemetry(context, options = {}) {
             rememberPolicy(token, policy);
             return { status: 'ok', policy };
         } catch (_error) {
+            // The key can change while the request is failing. The previous
+            // workspace's cache must not be applied to the new session.
+            if (readSessionKey() !== token) return { status: 'signed_out', policy: null };
             return { status: 'unavailable', policy: cachedPolicyFor(token) };
         } finally {
             clearTimeout(timer);

@@ -6,14 +6,11 @@
  */
 
 const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
 
 const DEFAULT_ENDPOINT = 'https://www.pkgscan.dev/api/telemetry/dev-guard';
 const EXTENSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const EXTENSION_VERSION = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/;
 const SESSION_KEY = /^dg_session_[a-f0-9]{64}$/;
-const SESSION_KEY_MAX = 96;
 const SESSION_SECRET_KEY = 'devGuard.sessionKey';
 
 function policyEndpoint(telemetryEndpoint) {
@@ -75,26 +72,6 @@ function installationFingerprint(machineId, appName) {
     return crypto.createHash('sha256').update(`devguard-install\n${machine}\n${app}`).digest('hex');
 }
 
-/** Install times from the editor's extensions.json, keyed by lowercase id. */
-function loadInstallTimes(extensionPath) {
-    const times = new Map();
-    if (!extensionPath) return times;
-    try {
-        const file = path.join(path.dirname(extensionPath), 'extensions.json');
-        const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (!Array.isArray(raw)) return times;
-        for (const entry of raw) {
-            const id = entry && entry.identifier && entry.identifier.id;
-            const ts = entry && entry.metadata && entry.metadata.installedTimestamp;
-            if (!id || typeof ts !== 'number' || !Number.isFinite(ts)) continue;
-            times.set(String(id).toLowerCase(), new Date(ts).toISOString());
-        }
-    } catch (_error) {
-        return times;
-    }
-    return times;
-}
-
 function installedExtensionPayload(extensions) {
     const out = [];
     for (const ext of Array.isArray(extensions) ? extensions : []) {
@@ -127,14 +104,21 @@ function installedExtensionPayload(extensions) {
 
 const POLICY_REGISTRIES = new Set(['vscode-marketplace', 'openvsx', 'cursor-marketplace']);
 
+/** A missing registry means every marketplace. An unknown slug is dropped, not widened. */
+function policyRegistry(item) {
+    if (typeof item === 'string' || item.registry == null || item.registry === '') return 'all';
+    const raw = String(item.registry).trim().toLowerCase();
+    if (!raw || raw === 'all' || raw === '*') return 'all';
+    const registry = raw === 'open-vsx' ? 'openvsx' : raw;
+    return POLICY_REGISTRIES.has(registry) ? registry : null;
+}
+
 function policyEntry(item) {
     const rawId = typeof item === 'string' ? item : item && item.id;
     if (typeof rawId !== 'string' || !EXTENSION_ID.test(rawId)) return null;
-    const rawRegistry = typeof item === 'string' ? 'all' : String(item.registry || 'all').trim().toLowerCase();
-    return {
-        id: rawId.toLowerCase(),
-        registry: POLICY_REGISTRIES.has(rawRegistry) ? rawRegistry : 'all'
-    };
+    const registry = policyRegistry(item);
+    if (!registry) return null;
+    return { id: rawId.toLowerCase(), registry };
 }
 
 function policyEntryList(list) {
@@ -210,7 +194,6 @@ module.exports = {
     EXTENSION_ID,
     EXTENSION_VERSION,
     SESSION_KEY,
-    SESSION_KEY_MAX,
     SESSION_SECRET_KEY,
     policyEndpoint,
     signOutEndpoint,
@@ -220,6 +203,5 @@ module.exports = {
     installedExtensionPayload,
     parseExtensionPolicy,
     extensionAllowedByWorkspace,
-    policyRemovals,
-    loadInstallTimes
+    policyRemovals
 };
