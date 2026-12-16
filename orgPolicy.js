@@ -12,6 +12,7 @@ const path = require('path');
 const DEFAULT_ENDPOINT = 'https://www.pkgscan.dev/api/telemetry/dev-guard';
 const EXTENSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const EXTENSION_VERSION = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/;
+const SESSION_KEY = /^dg_session_[a-f0-9]{64}$/;
 const SESSION_KEY_MAX = 96;
 const SESSION_SECRET_KEY = 'devGuard.sessionKey';
 
@@ -44,7 +45,10 @@ function buildSignInUrl(telemetryEndpoint, redirectUri, state) {
  * URI callback. `state` must equal the value this window generated for its
  * own sign-in. With no sign-in pending every callback is refused, so a link
  * on a web page cannot sign the user into someone else's workspace.
- * Accepts `key`, `sessionKey`, `seatToken`, or `token` query parameters.
+ * Reads only `key`. The value is trimmed and not truncated. It is accepted
+ * only when it matches SESSION_KEY (`dg_session_` plus 64 lowercase hex
+ * characters). A missing key is `missing_key`; a present key that fails the
+ * pattern is `invalid_key`.
  */
 function parseAuthCallbackQuery(query, expectedState) {
     const params = new URLSearchParams(String(query || ''));
@@ -52,15 +56,11 @@ function parseAuthCallbackQuery(query, expectedState) {
     if (!expectedState || state !== expectedState) {
         return { ok: false, reason: 'state_mismatch' };
     }
-    const rawKey = (
-        params.get('key') ||
-        params.get('sessionKey') ||
-        params.get('seatToken') ||
-        params.get('token') ||
-        ''
-    ).trim().slice(0, SESSION_KEY_MAX);
-    if (!rawKey) return { ok: false, reason: 'missing_key' };
-    return { ok: true, key: rawKey };
+    const rawKey = params.get('key');
+    if (rawKey === null) return { ok: false, reason: 'missing_key' };
+    const sessionKey = String(rawKey).trim();
+    if (!SESSION_KEY.test(sessionKey)) return { ok: false, reason: 'invalid_key' };
+    return { ok: true, sessionKey };
 }
 
 /**
@@ -121,7 +121,6 @@ function installedExtensionPayload(extensions) {
             row.registry = registry;
         }
         out.push(row);
-        if (out.length >= 200) break;
     }
     return out;
 }
@@ -210,6 +209,7 @@ module.exports = {
     DEFAULT_ENDPOINT,
     EXTENSION_ID,
     EXTENSION_VERSION,
+    SESSION_KEY,
     SESSION_KEY_MAX,
     SESSION_SECRET_KEY,
     policyEndpoint,

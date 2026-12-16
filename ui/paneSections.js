@@ -156,7 +156,8 @@ const AUDIT_LABELS = {
     restored: ['Restored', 'warn'],
     terminated: ['Task killed', 'bad'],
     file_allowed: ['File allowed', 'warn'],
-    file_unallowed: ['File allow revoked', '']
+    file_unallowed: ['File allow revoked', ''],
+    policy_failed: ['Removal failed', 'bad']
 };
 
 const HC_ICONS = {

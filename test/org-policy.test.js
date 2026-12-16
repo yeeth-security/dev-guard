@@ -47,21 +47,30 @@ test('installation fingerprint is a stable hash of machine and IDE', () => {
 });
 
 test('auth URI callback verifies CSRF state and extracts session key', () => {
+    const sessionKey = `dg_session_${'ab'.repeat(32)}`;
     assert.deepEqual(
-        parseAuthCallbackQuery('key=sess_xyz_99&state=s1', 's1'),
-        { ok: true, key: 'sess_xyz_99' }
+        parseAuthCallbackQuery(`key=${sessionKey}&state=s1`, 's1'),
+        { ok: true, sessionKey }
     );
     assert.deepEqual(
-        parseAuthCallbackQuery('sessionKey=sess_2&state=s1', 's1'),
-        { ok: true, key: 'sess_2' }
+        parseAuthCallbackQuery(`sessionKey=${sessionKey}&state=s1`, 's1'),
+        { ok: false, reason: 'missing_key' }
     );
     assert.deepEqual(
-        parseAuthCallbackQuery('key=sess_xyz_99&state=wrong', 's1'),
+        parseAuthCallbackQuery(`key=${sessionKey}&state=wrong`, 's1'),
         { ok: false, reason: 'state_mismatch' }
     );
     assert.deepEqual(
         parseAuthCallbackQuery('state=s1', 's1'),
         { ok: false, reason: 'missing_key' }
+    );
+    assert.deepEqual(
+        parseAuthCallbackQuery(`key=${sessionKey}ff&state=s1`, 's1'),
+        { ok: false, reason: 'invalid_key' }
+    );
+    assert.deepEqual(
+        parseAuthCallbackQuery('key=not-a-session-key&state=s1', 's1'),
+        { ok: false, reason: 'invalid_key' }
     );
 });
 
@@ -160,6 +169,14 @@ test('installed payload keeps id, version, enablement, install date, hash, and s
     ]);
 });
 
+test('installed payload includes every extension past the old 200 row cap', () => {
+    const extensions = Array.from({ length: 201 }, (_, i) => ({
+        id: `pub.ext${i}`,
+        packageJSON: { version: '1.0.0' }
+    }));
+    assert.equal(installedExtensionPayload(extensions).length, 201);
+});
+
 test('telemetry flush omits seatToken and extensions when token is empty, and attaches them with GET policy when set', async () => {
     const Module = require('module');
     const vscodeStub = {
@@ -195,24 +212,37 @@ test('telemetry flush omits seatToken and extensions when token is empty, and at
     };
 
     const requests = [];
+    const sessionKey = `dg_session_${'ab'.repeat(32)}`;
+    const otherSessionKey = `dg_session_${'cd'.repeat(32)}`;
     let currentToken = '';
+    let policyMode = 'ok';
+    let holdPolicyGet = false;
+    let releasePolicyGet = () => {};
+    let policyGate = new Promise(resolve => { releasePolicyGet = resolve; });
     const sha = 'b'.repeat(64);
+    let inventoryThrows = false;
     const telemetry = createTelemetry(context, {
         vscodeApi: vscodeStub,
         autoFlushMs: 0,
-        getSeatToken: () => currentToken,
-        getInstalledExtensions: () => [
-            {
-                id: 'good.ext',
-                packageJSON: { version: '1.2.3' },
-                installedAt: '2026-01-02T00:00:00.000Z',
-                sha256: sha,
-                source: 'gallery'
-            }
-        ],
+        getSessionKey: () => currentToken,
+        getInstalledExtensions: () => {
+            if (inventoryThrows) throw new Error('inventory failed');
+            return [
+                {
+                    id: 'good.ext',
+                    packageJSON: { version: '1.2.3' },
+                    installedAt: '2026-01-02T00:00:00.000Z',
+                    sha256: sha,
+                    source: 'gallery'
+                }
+            ];
+        },
         fetchImpl: async (url, init) => {
+            if (init.method === 'GET' && holdPolicyGet) await policyGate;
             requests.push({ url, method: init.method, headers: init.headers, body: init.body ? JSON.parse(init.body) : null });
             if (init.method === 'GET') {
+                if (policyMode === 'denied') return { ok: false, status: 401, json: async () => ({}) };
+                if (policyMode === 'down') return { ok: false, status: 503, json: async () => ({}) };
                 return {
                     ok: true,
                     status: 200,
@@ -233,19 +263,21 @@ test('telemetry flush omits seatToken and extensions when token is empty, and at
     telemetry.record('audit_completed', { trigger: 'manual' });
     await telemetry.flush();
     assert.equal(requests.length, 1);
-    assert.equal('seatToken' in requests[0].body, false);
+    assert.equal('sessionKey' in requests[0].body, false);
     assert.equal('fingerprint' in requests[0].body, false);
     assert.equal('extensions' in requests[0].body, false);
-    assert.equal(await telemetry.pullExtensionPolicy(), null);
+    assert.deepEqual(await telemetry.pullExtensionPolicy(), { status: 'signed_out', policy: null });
+    assert.equal(telemetry.hasSessionKey(), false);
     assert.equal(requests.length, 1);
 
     // Non-empty seat token: POST includes seatToken + extensions (with sha256, source, enabled: true),
     // and GET /policy sends Authorization: Bearer <token>.
-    currentToken = 'seat_test_token_123';
+    currentToken = sessionKey;
     telemetry.record('audit_completed', { trigger: 'manual' });
     await telemetry.flush();
     assert.equal(requests.length, 2);
-    assert.equal(requests[1].body.seatToken, 'seat_test_token_123');
+    assert.equal(requests[1].body.sessionKey, sessionKey);
+    assert.equal('inventoryTruncated' in requests[1].body, false);
     assert.equal(requests[1].body.fingerprint, installationFingerprint('machine-a', 'Cursor'));
     assert.deepEqual(requests[1].body.extensions, [
         {
@@ -262,12 +294,48 @@ test('telemetry flush omits seatToken and extensions when token is empty, and at
     assert.equal(requests.length, 3);
     assert.equal(requests[2].method, 'GET');
     assert.match(requests[2].url, /\/api\/telemetry\/dev-guard\/policy$/);
-    assert.equal(requests[2].headers.authorization, 'Bearer seat_test_token_123');
+    assert.equal(requests[2].headers.authorization, `Bearer ${sessionKey}`);
     assert.equal(requests[2].headers['x-devguard-fingerprint'], installationFingerprint('machine-a', 'Cursor'));
-    assert.deepEqual(policy, {
+    const expectedPolicy = {
         allow: [{ id: 'allowed.ext', registry: 'all' }],
         deny: [{ id: 'denied.ext', registry: 'all' }]
-    });
+    };
+    assert.deepEqual(policy, { status: 'ok', policy: expectedPolicy });
+    assert.equal(telemetry.hasSessionKey(), true);
+
+    // A failed refresh reuses the last good policy for this seat.
+    policyMode = 'down';
+    assert.deepEqual(await telemetry.pullExtensionPolicy(), { status: 'unavailable', policy: expectedPolicy });
+
+    // A 401 for a request that started before the key changed must not drop the new seat's cache.
+    policyMode = 'denied';
+    holdPolicyGet = true;
+    policyGate = new Promise(resolve => { releasePolicyGet = resolve; });
+    const staleDenial = telemetry.pullExtensionPolicy();
+    await new Promise(resolve => setImmediate(resolve));
+    currentToken = otherSessionKey;
+    releasePolicyGet();
+    assert.deepEqual(await staleDenial, { status: 'signed_out', policy: null });
+    currentToken = sessionKey;
+    holdPolicyGet = false;
+    policyMode = 'down';
+    assert.deepEqual(await telemetry.pullExtensionPolicy(), { status: 'unavailable', policy: expectedPolicy });
+
+    // A 401 for the current key clears the cache, so the next outage applies nothing.
+    policyMode = 'denied';
+    assert.deepEqual(await telemetry.pullExtensionPolicy(), { status: 'unauthorized', policy: null });
+    policyMode = 'down';
+    assert.deepEqual(await telemetry.pullExtensionPolicy(), { status: 'unavailable', policy: null });
+
+    // Inventory failure still sends the batch, with an empty extension list.
+    inventoryThrows = true;
+    policyMode = 'ok';
+    telemetry.record('audit_completed', { trigger: 'manual' });
+    await telemetry.flush();
+    const last = requests[requests.length - 1];
+    assert.equal(last.method, 'POST');
+    assert.equal(last.body.sessionKey, sessionKey);
+    assert.deepEqual(last.body.extensions, []);
 });
 
 test('audit cycle uninstalls workspace-denied extension and skips workspace-allowed advisory match', async () => {
@@ -283,7 +351,8 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
             all: [
                 { id: 'Denied.Ext', packageJSON: { version: '1.0.0' } },
                 { id: 'Allowed.ByOrg', packageJSON: { version: '2.0.0' } },
-                { id: 'Both.InPolicy', packageJSON: { version: '3.0.0' } }
+                { id: 'Both.InPolicy', packageJSON: { version: '3.0.0' } },
+                { id: 'yeeth.dev-guard', packageJSON: { version: '0.1.4' } }
             ]
         },
         workspace: {
@@ -316,14 +385,15 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
         if (request === './advisories/sync') {
             return {
                 mergeAdvisories: (a, b) => [...a, ...b],
-                fetchPkgscanAdvisories: async () => ({
-                    entries: [
-                        { extensionId: 'allowed.byorg', version: '*', severity: 'critical', registry: null }
-                    ],
-                    rawItems: [],
-                    etag: null,
-                    minWaitMs: 0
-                })
+                fetchPkgscanAdvisories: async () => {
+                    if (syncThrows) throw new Error('advisory sync failed');
+                    return {
+                        entries: advisoryEntries,
+                        rawItems: [],
+                        etag: null,
+                        minWaitMs: 0
+                    };
+                }
             };
         }
         return originalLoad.call(this, request, ...rest);
@@ -333,7 +403,9 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
     Module._load = originalLoad;
 
     const store = new Map();
+    let syncThrows = false;
     const context = {
+        extension: { id: 'Yeeth.Dev-Guard' },
         extensionPath: tmpDir,
         globalState: {
             get: k => store.get(k),
@@ -341,16 +413,21 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
         }
     };
     const events = [];
+    let advisoryEntries = [
+        { extensionId: 'allowed.byorg', version: '*', severity: 'critical', registry: null }
+    ];
+    const workspacePolicy = parseExtensionPolicy({
+        extensionPolicy: {
+            allow: ['allowed.byorg', 'both.inpolicy'],
+            deny: ['denied.ext', 'both.inpolicy', 'yeeth.dev-guard'],
+            remove: ['Denied.Ext', 'Both.InPolicy', 'yeeth.dev-guard']
+        }
+    });
     const telemetry = {
         record: (name, props) => events.push({ name, props }),
         flush: async () => {},
-        pullExtensionPolicy: async () => parseExtensionPolicy({
-            extensionPolicy: {
-                allow: ['allowed.byorg', 'both.inpolicy'],
-                deny: ['denied.ext', 'both.inpolicy'],
-                remove: ['Denied.Ext', 'Both.InPolicy']
-            }
-        })
+        hasSessionKey: () => true,
+        pullExtensionPolicy: async () => ({ status: 'ok', policy: workspacePolicy })
     };
     const auditEvents = [];
     const audit = { record: event => auditEvents.push(event) };
@@ -361,6 +438,7 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
         // Denied.Ext is uninstalled even though it was in local devGuard.allowlist;
         // Both.InPolicy is skipped because it is also in workspace allow.
         assert.deepEqual(uninstalled, ['Denied.Ext']);
+        assert.equal(uninstalled.includes('yeeth.dev-guard'), false);
         assert.equal(warnings.length, 1);
         assert.match(warnings[0], /DevGuard removed 1 extension on your workspace deny list/);
         assert.deepEqual(
@@ -372,6 +450,71 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
         assert.ok(events.some(e => e.name === 'audit_completed'));
         // Allowed.ByOrg matches the advisory feed, but workspace allow suppresses it.
         assert.equal(events.some(e => e.name === 'malicious_found'), false);
+
+        // Advisory sync throws after the deny list has already been enforced.
+        syncThrows = true;
+        uninstalled.length = 0;
+        await checkAndReportMaliciousExtensions(context, telemetry, { show() {}, appendLine() {} }, 'manual', null, audit);
+        assert.deepEqual(uninstalled, ['Denied.Ext']);
+        syncThrows = false;
+
+        // The server is down, but the last good policy is still applied.
+        events.length = 0;
+        uninstalled.length = 0;
+        warnings.length = 0;
+        const cached = {
+            record: (name, props) => events.push({ name, props }),
+            flush: async () => {},
+            hasSessionKey: () => true,
+            pullExtensionPolicy: async () => ({ status: 'unavailable', policy: workspacePolicy })
+        };
+        await checkAndReportMaliciousExtensions(context, cached, { show() {}, appendLine() {} }, 'manual', null, audit);
+        assert.deepEqual(uninstalled, ['Denied.Ext']);
+
+        // A rejected key signs the editor out and does not uninstall from that response.
+        let rejected = false;
+        uninstalled.length = 0;
+        const rejectedTelemetry = {
+            record: () => {},
+            flush: async () => {},
+            hasSessionKey: () => false,
+            pullExtensionPolicy: async () => ({ status: 'unauthorized', policy: null })
+        };
+        await checkAndReportMaliciousExtensions(
+            context, rejectedTelemetry, { show() {}, appendLine() {} }, 'manual', null, audit,
+            { onSessionRejected: () => { rejected = true; } }
+        );
+        assert.equal(rejected, true);
+        assert.deepEqual(uninstalled, []);
+
+        // A clean signed-out change stays on the daily heartbeat. Signed in, it records now.
+        advisoryEntries = [
+            { extensionId: 'not.installed', version: '*', severity: 'high', registry: null }
+        ];
+        fs.rmSync(path.join(tmpDir, '.pkgscan-advisories-cache.json'), { force: true });
+        const heartbeats = [];
+        const signedOutChange = {
+            record: (name, props) => events.push({ name, props }),
+            recordOnce: (_key, name) => heartbeats.push(name),
+            flush: async () => {},
+            hasSessionKey: () => false,
+            pullExtensionPolicy: async () => ({ status: 'signed_out', policy: null })
+        };
+        events.length = 0;
+        await checkAndReportMaliciousExtensions(context, signedOutChange, { show() {}, appendLine() {} }, 'change', null, audit);
+        assert.equal(events.some(e => e.name === 'audit_completed'), false);
+        assert.ok(heartbeats.includes('audit_completed'));
+
+        heartbeats.length = 0;
+        events.length = 0;
+        const signedInChange = {
+            ...signedOutChange,
+            hasSessionKey: () => true,
+            pullExtensionPolicy: async () => ({ status: 'ok', policy: workspacePolicy })
+        };
+        await checkAndReportMaliciousExtensions(context, signedInChange, { show() {}, appendLine() {} }, 'change', null, audit);
+        assert.ok(events.some(e => e.name === 'audit_completed'));
+        assert.equal(heartbeats.length, 0);
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -22,6 +22,7 @@ const path = require('path');
 const fs = require('fs');
 const { createTelemetry, bucketCount, bucketDuration } = require('./telemetry');
 const {
+    SESSION_KEY,
     SESSION_SECRET_KEY,
     buildSignInUrl,
     parseAuthCallbackQuery,
@@ -189,17 +190,30 @@ function activate(context) {
 
     let sessionKey = '';
     let pendingAuthState = '';
+    // Sign-in, sign-out, and secret edits bump this so a late secrets.get
+    // cannot write an older key over a newer one.
+    let sessionEpoch = 0;
+    let secretsWatcher = null;
+    const applyStoredSessionKey = (stored, epoch) => {
+        if (epoch !== sessionEpoch) return null;
+        const previous = sessionKey;
+        const trimmed = typeof stored === 'string' ? stored.trim() : '';
+        const next = SESSION_KEY.test(trimmed) ? trimmed : '';
+        sessionKey = next;
+        pane?.refresh();
+        return { previous, next };
+    };
+    let secretsReady = null;
     if (context.secrets && typeof context.secrets.get === 'function') {
-        void Promise.resolve(context.secrets.get(SESSION_SECRET_KEY)).then(stored => {
-            if (typeof stored === 'string' && stored.trim()) {
-                sessionKey = stored.trim();
-                pane?.refresh();
-            }
-        }).catch(() => {});
+        const epoch = sessionEpoch;
+        secretsReady = Promise.resolve()
+            .then(() => context.secrets.get(SESSION_SECRET_KEY))
+            .then(stored => { applyStoredSessionKey(stored, epoch); })
+            .catch(() => {});
     }
 
     const telemetry = createTelemetry(context, {
-        getSeatToken: () => sessionKey,
+        getSessionKey: () => sessionKey,
         getInstalledExtensions: () => {
             const all = vscode.extensions.all || [];
             const times = loadInstallTimes(context.extensionPath);
@@ -208,7 +222,7 @@ function activate(context) {
             const hashed = new Map(
                 hashExtensions(all, provenance).map(row => [String(row.id).toLowerCase(), row])
             );
-            return all.map(ext => {
+            return all.filter(ext => isStillOnDisk(ext)).map(ext => {
                 const meta = hashed.get(String(ext.id || '').toLowerCase());
                 const fromGallery = meta && meta.source === 'gallery';
                 return {
@@ -264,16 +278,52 @@ function activate(context) {
         }
     });
 
+    // pkgscan already rejected the key. Clear it here; do not call telemetry.signOut.
+    const clearRejectedSession = () => {
+        sessionEpoch++;
+        sessionKey = '';
+        pendingAuthState = '';
+        try {
+            const drop = context.secrets?.delete?.(SESSION_SECRET_KEY);
+            if (drop && typeof drop.then === 'function') void drop.catch(() => {});
+        } catch (_error) { /* ignore */ }
+        pane?.refresh();
+        vscode.window.setStatusBarMessage?.('DevGuard: pkgscan.dev rejected the session. Signed out.', 4000);
+    };
+
     // Background monitor: jittered startup check + 5-minute poll loop + focus/change listeners.
     const monitor = createAdvisoryMonitor({
         vscodeApi: vscode,
         runAudit: trigger => checkAndReportMaliciousExtensions(context, telemetry, outputChannel, trigger, history, audit, {
             onRefresh: () => pane?.refresh(),
-            onOpenPane: () => pane?.show()
+            onOpenPane: () => pane?.show(),
+            onSessionRejected: () => clearRejectedSession()
         })
     });
     activeMonitor = monitor;
-    monitor.start();
+    if (context.secrets && typeof context.secrets.onDidChange === 'function') {
+        secretsWatcher = context.secrets.onDidChange(event => {
+            if (!event || event.key !== SESSION_SECRET_KEY) return;
+            if (!context.secrets || typeof context.secrets.get !== 'function') return;
+            const previous = sessionKey;
+            sessionEpoch++;
+            const epoch = sessionEpoch;
+            Promise.resolve()
+                .then(() => context.secrets.get(SESSION_SECRET_KEY))
+                .then(stored => {
+                    const applied = applyStoredSessionKey(stored, epoch);
+                    if (!applied || !applied.next || applied.next === previous) return;
+                    void monitor.executeCycle('change');
+                })
+                .catch(() => {});
+        });
+    }
+    // The first audit should see the stored session. secrets.get is async; activate is not.
+    if (secretsReady) {
+        void secretsReady.finally(() => { monitor.start(); });
+    } else {
+        monitor.start();
+    }
 
     // One wait for startup and for every later list change. Each onDidChange
     // resets it. When it fires, the list has stopped flickering, so a reload
@@ -470,6 +520,7 @@ function activate(context) {
 
     const signOutSession = async () => {
         const key = sessionKey;
+        sessionEpoch++;
         sessionKey = '';
         pendingAuthState = '';
         let revoked = !key;
@@ -501,13 +552,43 @@ function activate(context) {
                     void vscode.window.showErrorMessage?.('DevGuard: sign-in callback could not be verified. Please try signing in again.');
                     return;
                 }
-                pendingAuthState = '';
-                sessionKey = parsed.key;
+                const previous = sessionKey;
+                const next = parsed.sessionKey;
+                // Persist first. A failed store must leave the previous session,
+                // the in-flight callback state, and the scan untouched.
+                let saved = false;
                 try {
-                    await context.secrets?.store?.(SESSION_SECRET_KEY, sessionKey);
-                } catch (_error) { /* ignore */ }
+                    if (typeof context.secrets?.store === 'function') {
+                        await context.secrets.store(SESSION_SECRET_KEY, next);
+                        saved = true;
+                    }
+                } catch (_error) { /* keep the session that is already stored */ }
+                if (!saved) {
+                    void vscode.window.showErrorMessage?.(
+                        previous
+                            ? 'DevGuard could not save the new pkgscan.dev session. Still signed in with the previous one.'
+                            : 'DevGuard could not save the pkgscan.dev session. You are not signed in.'
+                    );
+                    return;
+                }
+                sessionEpoch++;
+                sessionKey = next;
+                pendingAuthState = '';
                 pane?.refresh();
-                vscode.window.setStatusBarMessage?.('DevGuard: signed in to pkgscan.dev', 3000);
+                let revoked = true;
+                if (previous && previous !== next) {
+                    try {
+                        revoked = await telemetry.signOut(previous);
+                    } catch (_error) {
+                        revoked = false;
+                    }
+                }
+                vscode.window.setStatusBarMessage?.(
+                    revoked === false
+                        ? 'DevGuard: signed in to pkgscan.dev. The previous session could not be revoked.'
+                        : 'DevGuard: signed in to pkgscan.dev',
+                    revoked === false ? 4000 : 3000
+                );
                 telemetry.record('manual_scan_triggered', { from: 'signin' });
                 void telemetry.flush();
                 void monitor.executeCycle('manual');
@@ -548,7 +629,9 @@ function activate(context) {
 
     context.subscriptions.push(
         monitor, outputChannel, pane, proxyController, proxyConfigWatcher,
-        allowlistWatcher, auditWatcher, taskInterceptor, workspaceWatchers, ...commandDisposables
+        allowlistWatcher, auditWatcher, taskInterceptor, workspaceWatchers,
+        ...(secretsWatcher ? [secretsWatcher] : []),
+        ...commandDisposables
     );
     context.subscriptions.push({ dispose: () => { telemetry.dispose(); settledInstallSync.dispose(); } });
 }
@@ -1021,28 +1104,49 @@ function classifySource(source) {
  * Workspace policy always wins: this ignores `devGuard.removalMode` and the
  * local allowlist. Only a workspace allow entry keeps a denied extension.
  */
-async function enforceOrgDenyList(policy, telemetry, history, audit, provenance, editorRegistry) {
+async function enforceOrgDenyList(policy, telemetry, history, audit, provenance, editorRegistry, protectId) {
     const installed = (vscode.extensions.all || []).filter(ext => isStillOnDisk(ext));
-    const targets = policyRemovals(installed, policy, { provenance, editorRegistry });
+    // A workspace deny entry for this extension is not honored. Uninstalling the
+    // extension that enforces the list would leave every other deny entry unenforced.
+    const selfId = String(protectId || 'yeeth.dev-guard').toLowerCase();
+    const targets = policyRemovals(
+        installed.filter(ext => String(ext.id || '').toLowerCase() !== selfId),
+        policy,
+        { provenance, editorRegistry }
+    );
     if (targets.length === 0) return;
     const findings = targets.map(extension => ({
         extension,
         advisory: { severity: 'high', title: 'Denied by the workspace extension list' }
     }));
-    const { removed } = await uninstallFindings(vscode, findings, telemetry, 'policy_uninstalled');
-    if (removed.length === 0) return;
-    noteExtensionRemoved(history, audit, removed, 'policy');
-    // Not awaited: the toast resolves only when the user closes it, and the
-    // advisory check that follows must not wait for that.
-    void vscode.window.showWarningMessage(
-        `DevGuard removed ${removed.length} extension${removed.length === 1 ? '' : 's'} on your workspace deny list. Reload the window to finish.`,
-        'Reload Window'
-    ).then(choice => {
-        if (choice === 'Reload Window') {
-            telemetry?.record('reload_clicked', { from: 'policy_toast' });
-            void vscode.commands.executeCommand('workbench.action.reloadWindow');
+    const { removed, failed = [] } = await uninstallFindings(vscode, findings, telemetry, 'policy_uninstalled');
+    if (removed.length > 0) {
+        noteExtensionRemoved(history, audit, removed, 'policy');
+        // Not awaited: the toast resolves only when the user closes it, and the
+        // advisory check that follows must not wait for that.
+        void vscode.window.showWarningMessage(
+            `DevGuard removed ${removed.length} extension${removed.length === 1 ? '' : 's'} on your workspace deny list. Reload the window to finish.`,
+            'Reload Window'
+        ).then(choice => {
+            if (choice === 'Reload Window') {
+                telemetry?.record('reload_clicked', { from: 'policy_toast' });
+                void vscode.commands.executeCommand('workbench.action.reloadWindow');
+            }
+        });
+    }
+    if (failed.length > 0) {
+        for (const item of failed) {
+            audit?.record({
+                type: 'policy_failed',
+                id: item.extension.id,
+                version: (item.extension.packageJSON && item.extension.packageJSON.version) || 'unknown',
+                detail: 'workspace deny list'
+            });
         }
-    });
+        void vscode.window.showWarningMessage(
+            `DevGuard could not uninstall ${failed.length} extension${failed.length === 1 ? '' : 's'} on your workspace deny list.`
+        );
+    }
 }
 
 /**
@@ -1073,6 +1177,20 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
         // `cursor-marketplace` and `openvsx` client-side.
         const queryRegistry = editorRegistry && editorRegistry !== 'cursor-marketplace' && !hasNonGallery ? editorRegistry : null;
 
+        const policyResult = await telemetry?.pullExtensionPolicy?.();
+        let orgPolicy = null;
+        if (policyResult && policyResult.status === 'unauthorized') {
+            try { hooks.onSessionRejected?.(); } catch (_error) { /* session clear must not abort the scan */ }
+        } else if (policyResult && (policyResult.status === 'ok' || policyResult.status === 'unavailable')) {
+            orgPolicy = policyResult.policy || null;
+        }
+        if (orgPolicy) {
+            await enforceOrgDenyList(
+                orgPolicy, telemetry, history, audit, provenanceMap, editorRegistry,
+                (context.extension && context.extension.id) || 'yeeth.dev-guard'
+            );
+        }
+
         const pkgscan = await getPkgscanAdvisories(context, { trigger, registry: queryRegistry, telemetry });
         const entries = pkgscan.entries;
         const source = pkgscan.source;
@@ -1083,20 +1201,18 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
         // which auto mode removes again every time.
         // Revoked ids that the advisory feed does not list are checked against
         // the pkgscan engine scan, so a package like Ackee is flagged again.
-        const orgPolicy = await telemetry?.pullExtensionPolicy?.();
         const allow = readAllowlist(vscode);
         if (orgPolicy) {
-            await enforceOrgDenyList(orgPolicy, telemetry, history, audit, provenanceMap, editorRegistry);
-            for (const entry of orgPolicy.allow) {
-                if (entry.registry === 'all') allow.add(entry.id);
+            for (const ext of allExtensions) {
+                if (extensionAllowedByWorkspace(orgPolicy, ext, provenanceMap, editorRegistry)) {
+                    allow.add(String(ext.id || '').toLowerCase());
+                }
             }
         }
         const matched = entries.length > 0
             ? findMatchingAdvisories(allExtensions, entries, provenanceMap, editorRegistry)
             : [];
-        const found = filterLiveFindings(matched, allow).filter(finding =>
-            !orgPolicy || !extensionAllowedByWorkspace(orgPolicy, finding.extension, provenanceMap, editorRegistry)
-        );
+        const found = filterLiveFindings(matched, allow);
         const freshEngineFlags = await appendRevokedEngineThreats(found, allExtensions, allow, editorRegistry, audit);
         if (freshEngineFlags.length > 0) {
             forgetExtensionsInLedger(context, freshEngineFlags);
@@ -1120,9 +1236,13 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
         // Avoid blasting identical clean poll events every 5 minutes (288x/day per open window).
         // Always record immediately when findings exist, when the feed is stale, or on manual/install checks;
         // for clean background/startup polls, record at most once per 24h heartbeat.
-        // `change` (an uninstall, usually) also records now: the request carries the
-        // installed list, and a signed-in workspace should not see a day-old one.
-        if (found.length > 0 || stale || trigger === 'manual' || trigger === 'install' || trigger === 'change' || trigger === 'unallow') {
+        // A signed-in `change` records now: the request carries the installed
+        // list, and a signed-in workspace should not see a day-old one.
+        // Signed-out changes stay on the daily heartbeat.
+        const changeWhileSignedIn = trigger === 'change'
+            && typeof telemetry?.hasSessionKey === 'function'
+            && telemetry.hasSessionKey();
+        if (found.length > 0 || stale || trigger === 'manual' || trigger === 'install' || changeWhileSignedIn || trigger === 'unallow') {
             telemetry?.record('audit_completed', auditProps);
             telemetry?.record('poll_completed', pollProps);
         } else if (typeof telemetry?.recordOnce === 'function') {

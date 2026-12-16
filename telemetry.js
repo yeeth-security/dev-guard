@@ -11,7 +11,9 @@
  *   Signed out, nothing identifies the machine. Once the user signs in to a
  *   pkgscan.dev workspace, each flush also carries the session key, a hash of
  *   the editor's machine id, and the installed extension list, so the
- *   workspace can apply its allow/deny list.
+ *   workspace can apply its allow/deny list. The last policy for that session key
+ *   is cached under a hash of the session key so a failed refresh can reuse it.
+ *   Signing out drops the cache; the key itself is never stored.
  *
  * Deduplication model:
  *   - `recordState(stateKey, name, props)`: Persists a hash of `props` in
@@ -32,7 +34,7 @@ const {
     DEFAULT_ENDPOINT,
     EXTENSION_ID,
     EXTENSION_VERSION,
-    SESSION_KEY_MAX,
+    SESSION_KEY,
     policyEndpoint,
     signOutEndpoint,
     installedExtensionPayload,
@@ -44,6 +46,7 @@ const INSTALL_ID_KEY = 'devGuard.installId';
 const NOTICE_KEY = 'devGuard.telemetryNoticeVersion';
 const STATE_HASHES_KEY = 'devGuard.telemetryStateHashes';
 const COOLDOWNS_KEY = 'devGuard.telemetryCooldowns';
+const POLICY_CACHE_KEY = 'devGuard.extensionPolicyCache';
 const NOTICE_VERSION = 1;
 const MAX_QUEUE = 25;
 const MAX_STRING = 64;
@@ -51,6 +54,8 @@ const MAX_PROPS = 12;
 const FLUSH_TIMEOUT_MS = 5000;
 const DEFAULT_AUTO_FLUSH_MS = 2000;
 const DEFAULT_ONCE_TTL_MS = 24 * 60 * 60 * 1000;
+// 80KB stays under the server's 96KB body limit.
+const MAX_INVENTORY_JSON = 80 * 1024;
 
 /** Strict validators for identifier props so free-form text cannot leak. */
 const PROP_VALUE_VALIDATORS = {
@@ -107,6 +112,10 @@ function stateFingerprint(props) {
     return Object.keys(cleaned).sort().map(k => `${k}=${String(cleaned[k])}`).join('&');
 }
 
+function hashSessionKey(token) {
+    return crypto.createHash('sha256').update(token).digest('hex');
+}
+
 function getOrCreateInstallId(context) {
     try {
         const existing = context.globalState.get(INSTALL_ID_KEY);
@@ -155,6 +164,9 @@ function createTelemetry(context, options = {}) {
     let autoFlushTimer = null;
     let activeController = null;
     let disposed = false;
+    // Loaded lazily. null after sign-out so a slow globalState delete cannot restore it.
+    let policyCacheLoaded = false;
+    let policyCache = null;
 
     function isEnabled() {
         if (disposed) return false;
@@ -224,7 +236,7 @@ function createTelemetry(context, options = {}) {
             if (queue.length === 0) return;
 
             const events = queue.splice(0, MAX_QUEUE);
-            const seatToken = readSeatToken();
+            const sessionKey = readSessionKey();
             const payload = {
                 v: 1, installId, sessionId,
                 extension: {
@@ -237,19 +249,36 @@ function createTelemetry(context, options = {}) {
                 },
                 events
             };
-            if (seatToken) {
-                payload.seatToken = seatToken;
+            if (sessionKey) {
+                payload.sessionKey = sessionKey;
                 if (fingerprint) payload.fingerprint = fingerprint;
-                const installed = typeof options.getInstalledExtensions === 'function'
-                    ? options.getInstalledExtensions()
-                    : [];
-                payload.extensions = installedExtensionPayload(installed);
             }
             const controller = new AbortController();
             activeController = controller;
             const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
             if (typeof timer.unref === 'function') timer.unref();
             try {
+                // Inventory is best-effort: a throw must not drop this batch or reject flush.
+                if (sessionKey) {
+                    let installed = [];
+                    if (typeof options.getInstalledExtensions === 'function') {
+                        try {
+                            installed = options.getInstalledExtensions();
+                        } catch (error) {
+                            console.warn('Could not read installed extensions:', error);
+                        }
+                    }
+                    payload.extensions = installedExtensionPayload(installed);
+                    if (JSON.stringify(payload).length > MAX_INVENTORY_JSON) {
+                        payload.inventoryTruncated = true;
+                        while (
+                            payload.extensions.length > 0
+                            && JSON.stringify(payload).length > MAX_INVENTORY_JSON
+                        ) {
+                            payload.extensions.pop();
+                        }
+                    }
+                }
                 const response = await fetchImpl(endpoint, {
                     method: 'POST',
                     headers: { 'content-type': 'application/json' },
@@ -286,18 +315,69 @@ function createTelemetry(context, options = {}) {
         }
     }
 
-    function readSeatToken() {
-        if (typeof options.getSeatToken !== 'function') return '';
+    function readSessionKey() {
+        if (typeof options.getSessionKey !== 'function') return '';
         try {
-            return String(options.getSeatToken() || '').trim().slice(0, SESSION_KEY_MAX);
+            const sessionKey = String(options.getSessionKey() || '').trim();
+            return SESSION_KEY.test(sessionKey) ? sessionKey : '';
         } catch (_error) {
             return '';
         }
     }
 
+    function hasSessionKey() {
+        return readSessionKey() !== '';
+    }
+
+    function readStoredPolicyCache() {
+        try {
+            const raw = context && context.globalState ? context.globalState.get(POLICY_CACHE_KEY) : null;
+            if (!raw || typeof raw !== 'object' || typeof raw.tokenHash !== 'string') return null;
+            const policy = raw.policy && typeof raw.policy === 'object' ? raw.policy : null;
+            return { tokenHash: raw.tokenHash, policy };
+        } catch (_error) {
+            return null;
+        }
+    }
+
+    function currentPolicyCache() {
+        if (!policyCacheLoaded) {
+            policyCacheLoaded = true;
+            policyCache = readStoredPolicyCache();
+        }
+        return policyCache;
+    }
+
+    /** Last good policy for this session key only. Another workspace's cache is not applied. */
+    function cachedPolicyFor(token) {
+        const entry = currentPolicyCache();
+        if (!entry || entry.tokenHash !== hashSessionKey(token)) return null;
+        return entry.policy;
+    }
+
+    function rememberPolicy(token, policy) {
+        policyCacheLoaded = true;
+        policyCache = {
+            tokenHash: hashSessionKey(token),
+            policy: policy ?? null
+        };
+        writeStateMap(context, POLICY_CACHE_KEY, policyCache);
+    }
+
+    function clearPolicyCache() {
+        policyCacheLoaded = true;
+        policyCache = null;
+        writeStateMap(context, POLICY_CACHE_KEY, undefined);
+    }
+
+    /**
+     * Loads the workspace allow/deny list for the current session key.
+     * A missing token does not clear the cache: a startup scan can run
+     * before the session key is loaded.
+     */
     async function pullExtensionPolicy() {
-        const token = readSeatToken();
-        if (!token || disposed) return null;
+        const token = readSessionKey();
+        if (!token || disposed) return { status: 'signed_out', policy: null };
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
         if (typeof timer.unref === 'function') timer.unref();
@@ -309,22 +389,34 @@ function createTelemetry(context, options = {}) {
                 headers,
                 signal: controller.signal
             });
-            if (!response.ok) return null;
-            return parseExtensionPolicy(await response.json());
+            // The session key can change while this request is in flight. A 401 for the
+            // old key must not sign out the key the user just stored.
+            if (readSessionKey() !== token) return { status: 'signed_out', policy: null };
+            if (response.status === 401 || response.status === 403) {
+                clearPolicyCache();
+                return { status: 'unauthorized', policy: null };
+            }
+            if (!response.ok) return { status: 'unavailable', policy: cachedPolicyFor(token) };
+            const policy = parseExtensionPolicy(await response.json());
+            if (readSessionKey() !== token) return { status: 'signed_out', policy: null };
+            rememberPolicy(token, policy);
+            return { status: 'ok', policy };
         } catch (_error) {
-            return null;
+            return { status: 'unavailable', policy: cachedPolicyFor(token) };
         } finally {
             clearTimeout(timer);
         }
     }
 
     /**
-     * Asks pkgscan to forget this seat key. Returns false when the server
-     * cannot be reached; the caller still clears the key on this editor.
+     * Asks pkgscan to forget this session key. Returns false when the server
+     * cannot be reached; the caller still clears the key on this editor,
+     * so the cached policy is dropped either way.
      */
     async function signOut(token) {
-        const key = String(token || readSeatToken() || '').trim().slice(0, SESSION_KEY_MAX);
-        if (!key) return false;
+        clearPolicyCache();
+        const key = String(token || readSessionKey() || '').trim();
+        if (!SESSION_KEY.test(key)) return false;
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
         if (typeof timer.unref === 'function') timer.unref();
@@ -342,7 +434,7 @@ function createTelemetry(context, options = {}) {
         }
     }
 
-    return { isEnabled, record, recordState, recordOnce, flush, pullExtensionPolicy, signOut, showNoticeOnce, dispose };
+    return { isEnabled, record, recordState, recordOnce, flush, pullExtensionPolicy, hasSessionKey, signOut, showNoticeOnce, dispose };
 }
 
 module.exports = { createTelemetry, bucketCount, bucketDuration, sanitizeProps, stateFingerprint };
