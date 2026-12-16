@@ -11,14 +11,23 @@ const DEFAULT_ENDPOINT = 'https://www.pkgscan.dev/api/telemetry/dev-guard';
 const EXTENSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const EXTENSION_VERSION = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/;
 const SESSION_KEY = /^dg_session_[a-f0-9]{64}$/;
+const SIGN_IN_CODE = /^dg_code_[a-f0-9]{64}$/;
 const SESSION_SECRET_KEY = 'devGuard.sessionKey';
 
+function telemetryRoute(telemetryEndpoint, route) {
+    return `${String(telemetryEndpoint || DEFAULT_ENDPOINT).replace(/\/+$/, '')}/${route}`;
+}
+
 function policyEndpoint(telemetryEndpoint) {
-    return `${String(telemetryEndpoint || DEFAULT_ENDPOINT).replace(/\/+$/, '')}/policy`;
+    return telemetryRoute(telemetryEndpoint, 'policy');
 }
 
 function signOutEndpoint(telemetryEndpoint) {
-    return `${String(telemetryEndpoint || DEFAULT_ENDPOINT).replace(/\/+$/, '')}/sign-out`;
+    return telemetryRoute(telemetryEndpoint, 'sign-out');
+}
+
+function sessionExchangeEndpoint(telemetryEndpoint) {
+    return telemetryRoute(telemetryEndpoint, 'session/exchange');
 }
 
 /**
@@ -38,26 +47,26 @@ function buildSignInUrl(telemetryEndpoint, redirectUri, state) {
 }
 
 /**
- * Extracts and validates the session key from a `<scheme>://yeeth.dev-guard/auth?...`
- * URI callback. `state` must equal the value this window generated for its
- * own sign-in. With no sign-in pending every callback is refused, so a link
- * on a web page cannot sign the user into someone else's workspace.
- * Reads only `key`. The value is trimmed and not truncated. It is accepted
- * only when it matches SESSION_KEY (`dg_session_` plus 64 lowercase hex
- * characters). A missing key is `missing_key`; a present key that fails the
- * pattern is `invalid_key`.
+ * Extracts and validates the one-time sign-in code from a
+ * `<scheme>://yeeth.dev-guard/auth?code=...&state=...` URI callback. The
+ * caller trades the code for a session key, so the key never appears in a URL.
+ * With no sign-in pending in this window every callback is refused as
+ * `not_pending`, so a link on a web page cannot sign the user into someone
+ * else's workspace. Otherwise `state` must equal the value this window
+ * generated, or the result is `state_mismatch`.
+ * Reads only `code`. The value is trimmed and accepted only when it matches
+ * SIGN_IN_CODE (`dg_code_` plus 64 lowercase hex characters). A missing code
+ * is `missing_code`; a present code that fails the pattern is `invalid_code`.
  */
 function parseAuthCallbackQuery(query, expectedState) {
+    if (!expectedState) return { ok: false, reason: 'not_pending' };
     const params = new URLSearchParams(String(query || ''));
-    const state = params.get('state') || '';
-    if (!expectedState || state !== expectedState) {
-        return { ok: false, reason: 'state_mismatch' };
-    }
-    const rawKey = params.get('key');
-    if (rawKey === null) return { ok: false, reason: 'missing_key' };
-    const sessionKey = String(rawKey).trim();
-    if (!SESSION_KEY.test(sessionKey)) return { ok: false, reason: 'invalid_key' };
-    return { ok: true, sessionKey };
+    if ((params.get('state') || '') !== expectedState) return { ok: false, reason: 'state_mismatch' };
+    const rawCode = params.get('code');
+    if (rawCode === null) return { ok: false, reason: 'missing_code' };
+    const code = rawCode.trim();
+    if (!SIGN_IN_CODE.test(code)) return { ok: false, reason: 'invalid_code' };
+    return { ok: true, code };
 }
 
 /**
@@ -197,6 +206,7 @@ module.exports = {
     SESSION_SECRET_KEY,
     policyEndpoint,
     signOutEndpoint,
+    sessionExchangeEndpoint,
     installationFingerprint,
     buildSignInUrl,
     parseAuthCallbackQuery,

@@ -37,6 +37,7 @@ const {
     SESSION_KEY,
     policyEndpoint,
     signOutEndpoint,
+    sessionExchangeEndpoint,
     installedExtensionPayload,
     installationFingerprint,
     parseExtensionPolicy
@@ -411,7 +412,7 @@ function createTelemetry(context, options = {}) {
             if (readSessionKey() !== token) return { status: 'signed_out', policy: null };
             if (response.status === 401 || response.status === 403) {
                 clearPolicyCache();
-                return { status: 'unauthorized', policy: null };
+                return { status: 'unauthorized', policy: null, sessionKey: token };
             }
             if (!response.ok) return { status: 'unavailable', policy: cachedPolicyFor(token) };
             const policy = parseExtensionPolicy(await response.json());
@@ -454,7 +455,34 @@ function createTelemetry(context, options = {}) {
         }
     }
 
-    return { isEnabled, record, recordState, recordOnce, flush, pullExtensionPolicy, hasSessionKey, signOut, showNoticeOnce, dispose };
+    /**
+     * Trades the one-time code from the sign-in callback for a session key.
+     * Runs with telemetry off: signing in is the user's explicit consent.
+     * Returns the key, or null when pkgscan refused the code or was unreachable.
+     */
+    async function exchangeSignInCode(code, state) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
+        if (typeof timer.unref === 'function') timer.unref();
+        try {
+            const response = await fetchImpl(sessionExchangeEndpoint(endpoint), {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ code, state }),
+                signal: controller.signal
+            });
+            if (!response.ok) return null;
+            const body = await response.json();
+            const sessionKey = body && typeof body.sessionKey === 'string' ? body.sessionKey : '';
+            return SESSION_KEY.test(sessionKey) ? sessionKey : null;
+        } catch (_error) {
+            return null;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    return { isEnabled, record, recordState, recordOnce, flush, pullExtensionPolicy, hasSessionKey, signOut, exchangeSignInCode, showNoticeOnce, dispose };
 }
 
 module.exports = { createTelemetry, bucketCount, bucketDuration, sanitizeProps, stateFingerprint };

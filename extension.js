@@ -89,6 +89,8 @@ const {
 // The community blocklist file malicious.json stays at its public URL for
 // clients published before 0.1.1. This version does not read it.
 const RECENT_SYNC_REUSE_MS = 4 * 60 * 1000; // Reuse cache on change events within 4 min of a poll
+// A locked Linux keyring can leave secrets.get pending forever. Scanning starts anyway after this.
+const SECRETS_LOAD_TIMEOUT_MS = 3000;
 let latestAdvisories = null;
 let latestFileThreats = [];
 // Flagged extensions still installed. The Extension threats section reads this.
@@ -207,8 +209,8 @@ function activate(context) {
         const epoch = sessionEpoch;
         secretsReady = Promise.resolve()
             .then(() => context.secrets.get(SESSION_SECRET_KEY))
-            .then(stored => { applyStoredSessionKey(stored, epoch); })
-            .catch(() => {});
+            .then(stored => applyStoredSessionKey(stored, epoch))
+            .catch(() => null);
     }
 
     const telemetry = createTelemetry(context, {
@@ -279,17 +281,25 @@ function activate(context) {
     });
 
     // pkgscan already rejected the key. Clear it here; do not call telemetry.signOut.
-    const clearRejectedSession = () => {
+    // Secret storage is shared by every window, so another window may have
+    // stored a newer key since this one loaded `rejected`. Keep that key.
+    const clearRejectedSession = rejected => {
+        if (!rejected || rejected !== sessionKey) return;
         sessionEpoch++;
+        const epoch = sessionEpoch;
         sessionKey = '';
         // Leave pendingAuthState. A 401 for the old key must not cancel a sign-in
         // the user already started in the browser.
-        try {
-            const drop = context.secrets?.delete?.(SESSION_SECRET_KEY);
-            if (drop && typeof drop.then === 'function') void drop.catch(() => {});
-        } catch (_error) { /* ignore */ }
         pane?.refresh();
         vscode.window.setStatusBarMessage?.('DevGuard: pkgscan.dev rejected the session. Signed out.', 4000);
+        if (typeof context.secrets?.get !== 'function') return;
+        Promise.resolve()
+            .then(() => context.secrets.get(SESSION_SECRET_KEY))
+            .then(stored => {
+                if (stored === rejected) return context.secrets.delete(SESSION_SECRET_KEY);
+                if (applyStoredSessionKey(stored, epoch)?.next) void monitor.executeCycle('change');
+            })
+            .catch(() => {});
     };
 
     // Background monitor: jittered startup check + 5-minute poll loop + focus/change listeners.
@@ -298,7 +308,7 @@ function activate(context) {
         runAudit: trigger => checkAndReportMaliciousExtensions(context, telemetry, outputChannel, trigger, history, audit, {
             onRefresh: () => pane?.refresh(),
             onOpenPane: () => pane?.show(),
-            onSessionRejected: () => clearRejectedSession()
+            onSessionRejected: clearRejectedSession
         })
     });
     activeMonitor = monitor;
@@ -321,7 +331,19 @@ function activate(context) {
     }
     // The first audit should see the stored session. secrets.get is async; activate is not.
     if (secretsReady) {
-        void secretsReady.finally(() => { monitor.start(); });
+        let monitorStarted = false;
+        const startMonitor = () => {
+            if (monitorStarted) return;
+            monitorStarted = true;
+            monitor.start();
+        };
+        const fallback = setTimeout(startMonitor, SECRETS_LOAD_TIMEOUT_MS);
+        void secretsReady.then(applied => {
+            clearTimeout(fallback);
+            // Scanning already started without the key. Apply the workspace policy now.
+            if (monitorStarted && applied?.next) void monitor.executeCycle('change');
+            startMonitor();
+        });
     } else {
         monitor.start();
     }
@@ -548,13 +570,21 @@ function activate(context) {
         ? vscode.window.registerUriHandler({
             handleUri: async uri => {
                 if (!uri || uri.path !== '/auth') return;
-                const parsed = parseAuthCallbackQuery(uri.query, pendingAuthState);
+                const state = pendingAuthState;
+                const parsed = parseAuthCallbackQuery(uri.query, state);
                 if (!parsed.ok) {
-                    void vscode.window.showErrorMessage?.('DevGuard: sign-in callback could not be verified. Please try signing in again.');
+                    // The editor can hand the callback to a window other than the one that opened the browser.
+                    void vscode.window.showErrorMessage?.(parsed.reason === 'not_pending'
+                        ? 'DevGuard: this window did not start a pkgscan.dev sign-in. Finish signing in from the window where you clicked Sign in, or sign in again here.'
+                        : 'DevGuard: sign-in callback could not be verified. Please try signing in again.');
+                    return;
+                }
+                const next = await telemetry.exchangeSignInCode(parsed.code, state);
+                if (!next) {
+                    void vscode.window.showErrorMessage?.('DevGuard: pkgscan.dev did not accept the sign-in. It may have expired. Please sign in again.');
                     return;
                 }
                 const previous = sessionKey;
-                const next = parsed.sessionKey;
                 // Persist first. A failed store must leave the previous session,
                 // the in-flight callback state, and the scan untouched.
                 let saved = false;
@@ -1191,7 +1221,7 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
         const policyResult = await telemetry?.pullExtensionPolicy?.();
         let orgPolicy = null;
         if (policyResult && policyResult.status === 'unauthorized') {
-            try { hooks.onSessionRejected?.(); } catch (_error) { /* session clear must not abort the scan */ }
+            try { hooks.onSessionRejected?.(policyResult.sessionKey); } catch (_error) { /* session clear must not abort the scan */ }
         } else if (policyResult && (policyResult.status === 'ok' || policyResult.status === 'unavailable')) {
             orgPolicy = policyResult.policy || null;
         }
