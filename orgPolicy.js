@@ -112,6 +112,8 @@ function installedExtensionPayload(extensions) {
 }
 
 const POLICY_REGISTRIES = new Set(['vscode-marketplace', 'openvsx', 'cursor-marketplace']);
+const ADVISORY_ID_MAX_LENGTH = 128;
+const MAX_ADVISORY_OVERRIDES = 256;
 
 /** A missing registry means every marketplace. An unknown slug is dropped, not widened. */
 function policyRegistry(item) {
@@ -130,18 +132,34 @@ function policyEntry(item) {
     return { id: rawId.toLowerCase(), registry };
 }
 
-function policyEntryList(list) {
-    const out = [];
-    const seen = new Set();
+/** Advisory ids as the feed's `id` field spells them: trimmed, compared exactly. */
+function advisoryIdList(list) {
+    const ids = new Set();
+    for (const value of Array.isArray(list) ? list : []) {
+        if (ids.size >= MAX_ADVISORY_OVERRIDES) break;
+        if (typeof value !== 'string') continue;
+        const id = value.trim();
+        if (id && id.length <= ADVISORY_ID_MAX_LENGTH) ids.add(id);
+    }
+    return [...ids];
+}
+
+/** Duplicate allow entries union their advisory overrides. */
+function policyEntryList(list, withOverrides = false) {
+    const byKey = new Map();
     for (const item of Array.isArray(list) ? list : []) {
         const entry = policyEntry(item);
         if (!entry) continue;
         const key = `${entry.registry}\n${entry.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push(entry);
+        const prior = byKey.get(key);
+        if (withOverrides) {
+            entry.advisoryOverrides = advisoryIdList([...(prior ? prior.advisoryOverrides : []), ...advisoryIdList(item.advisoryOverrides)]);
+        } else if (prior) {
+            continue;
+        }
+        byKey.set(key, entry);
     }
-    return out;
+    return [...byKey.values()];
 }
 
 /**
@@ -157,9 +175,8 @@ function installedRegistry(ext, provenance, editorRegistry) {
     return null;
 }
 
-function entryApplies(ruleRegistry, installedRegistry) {
-    if (!ruleRegistry || ruleRegistry === 'all') return true;
-    return ruleRegistry === installedRegistry;
+function entryApplies(entry, id, registry) {
+    return entry.id === id && (entry.registry === 'all' || entry.registry === registry);
 }
 
 /**
@@ -171,16 +188,21 @@ function parseExtensionPolicy(body) {
     const policy = body && body.extensionPolicy;
     if (!policy || typeof policy !== 'object') return null;
     return {
-        allow: policyEntryList(policy.allow),
+        allow: policyEntryList(policy.allow, true),
         deny: policyEntryList([...(Array.isArray(policy.deny) ? policy.deny : []), ...(Array.isArray(policy.remove) ? policy.remove : [])])
     };
 }
 
-function extensionAllowedByWorkspace(policy, ext, provenance, editorRegistry) {
-    if (!policy || !ext) return false;
-    const id = String(ext.id || '').toLowerCase();
-    const registry = installedRegistry(ext, provenance, editorRegistry);
-    return policy.allow.some(entry => entry.id === id && entryApplies(entry.registry, registry));
+/**
+ * A malware advisory outranks a workspace allow. The allow entry must list
+ * the advisory's id, so a new advisory for the same extension is flagged again.
+ */
+function workspaceOverridesAdvisory(policy, finding, provenance, editorRegistry) {
+    const advisoryId = finding.advisory && finding.advisory.id;
+    if (!policy || !advisoryId) return false;
+    const id = String(finding.extension.id || '').toLowerCase();
+    const registry = installedRegistry(finding.extension, provenance, editorRegistry);
+    return policy.allow.some(entry => entryApplies(entry, id, registry) && entry.advisoryOverrides.includes(advisoryId));
 }
 
 /** Installed extensions the policy denies. A workspace allow entry wins over deny. */
@@ -192,8 +214,8 @@ function policyRemovals(extensions, policy, context) {
         const id = String(ext.id || '').toLowerCase();
         if (!id || !policy) return false;
         const registry = installedRegistry(ext, provenance, editorRegistry);
-        const denied = policy.deny.some(entry => entry.id === id && entryApplies(entry.registry, registry));
-        const allowed = policy.allow.some(entry => entry.id === id && entryApplies(entry.registry, registry));
+        const denied = policy.deny.some(entry => entryApplies(entry, id, registry));
+        const allowed = policy.allow.some(entry => entryApplies(entry, id, registry));
         return denied && !allowed;
     });
 }
@@ -212,6 +234,6 @@ module.exports = {
     parseAuthCallbackQuery,
     installedExtensionPayload,
     parseExtensionPolicy,
-    extensionAllowedByWorkspace,
+    workspaceOverridesAdvisory,
     policyRemovals
 };

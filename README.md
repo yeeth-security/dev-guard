@@ -95,7 +95,7 @@ DevGuard sends pseudonymous usage stats to pkgscan.dev so we can tell whether it
 
 * **Sent:** scan outcomes, which extensions were flagged or removed (ID, version, severity), buttons clicked, extension and editor versions, OS, and a random install ID.
 * **Never sent:** file paths, extension display names, or advisory text. No machine identifier is sent unless you sign in.
-* **When signed in to a pkgscan.dev workspace:** your session key, a SHA-256 hash of the editor's machine ID, and your installed extensions (ID, version, install date, manifest hash, source, and for marketplace installs, which marketplace). The workspace can then allow extensions and uninstall ones on its deny list, whatever `devGuard.removalMode` and `devGuard.allowlist` say. Sign out from the side pane to stop.
+* **When signed in to a pkgscan.dev workspace:** your session key, a SHA-256 hash of the editor's machine ID, and your installed extensions (ID, version, install date, manifest hash, source, and for marketplace installs, which marketplace). The workspace can then allow extensions and uninstall ones on its deny list, whatever `devGuard.removalMode` and `devGuard.allowlist` say. A malware advisory overrides a workspace allow until the workspace admin overrides that advisory. Sign out from the side pane to stop.
 
 ---
 

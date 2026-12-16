@@ -98,7 +98,7 @@ test('an unknown policy registry is dropped and open-vsx is normalized', () => {
             remove: []
         }
     });
-    assert.deepEqual(policy.allow, [{ id: 'ok.ext', registry: 'openvsx' }]);
+    assert.deepEqual(policy.allow, [{ id: 'ok.ext', registry: 'openvsx', advisoryOverrides: [] }]);
     assert.deepEqual(policy.deny, [{ id: 'any.ext', registry: 'all' }]);
     const removals = policyRemovals(
         [{ id: 'ok.ext', registry: 'openvsx' }, { id: 'wide.ext', registry: 'vscode-marketplace' }],
@@ -115,6 +115,29 @@ test('a malformed policy body yields empty lists instead of throwing', () => {
     });
     assert.deepEqual(policy.allow, []);
     assert.deepEqual(policy.deny, [{ id: 'evil.ext', registry: 'all' }]);
+});
+
+test('advisory overrides keep trimmed, bounded, unique string ids and merge across duplicate allow entries', () => {
+    const policy = parseExtensionPolicy({
+        extensionPolicy: {
+            allow: [
+                { id: 'Ok.Ext', advisoryOverrides: [' adv-1 ', 'adv-1', '', '   ', 42, null, { id: 'adv-x' }, 'a'.repeat(129), 'a'.repeat(128)] },
+                { id: 'ok.ext', registry: 'all', advisoryOverrides: ['adv-2', 'adv-1'] },
+                { id: 'other.ext', advisoryOverrides: 'adv-3' },
+                'legacy.ext',
+                { id: 'many.ext', advisoryOverrides: Array.from({ length: 300 }, (_, i) => `adv-${i}`) }
+            ],
+            deny: [{ id: 'bad.ext', advisoryOverrides: ['adv-9'] }]
+        }
+    });
+    assert.deepEqual(policy.allow.slice(0, 3), [
+        { id: 'ok.ext', registry: 'all', advisoryOverrides: ['adv-1', 'a'.repeat(128), 'adv-2'] },
+        { id: 'other.ext', registry: 'all', advisoryOverrides: [] },
+        { id: 'legacy.ext', registry: 'all', advisoryOverrides: [] }
+    ]);
+    assert.equal(policy.allow[3].advisoryOverrides.length, 256);
+    assert.equal(policy.allow[3].advisoryOverrides[255], 'adv-255');
+    assert.deepEqual(policy.deny, [{ id: 'bad.ext', registry: 'all' }]);
 });
 
 test('setup section renders Sign in when signed out and Sign out when signed in', () => {
@@ -331,7 +354,7 @@ test('telemetry flush omits the session key and extensions when the key is empty
     assert.equal(requests[2].headers.authorization, `Bearer ${sessionKey}`);
     assert.equal(requests[2].headers['x-devguard-fingerprint'], installationFingerprint('machine-a', 'Cursor'));
     const expectedPolicy = {
-        allow: [{ id: 'allowed.ext', registry: 'all' }],
+        allow: [{ id: 'allowed.ext', registry: 'all', advisoryOverrides: [] }],
         deny: [{ id: 'denied.ext', registry: 'all' }]
     };
     assert.deepEqual(policy, { status: 'ok', policy: expectedPolicy });
@@ -340,6 +363,22 @@ test('telemetry flush omits the session key and extensions when the key is empty
     // A failed refresh reuses the last good policy for this session key.
     policyMode = 'down';
     assert.deepEqual(await telemetry.pullExtensionPolicy(), { status: 'unavailable', policy: expectedPolicy });
+
+    // A cache stored without advisory overrides is parsed again when a new window loads it.
+    const stored = store.get('devGuard.extensionPolicyCache');
+    store.set('devGuard.extensionPolicyCache', {
+        ...stored,
+        policy: { allow: [{ id: 'allowed.ext', registry: 'all' }], deny: stored.policy.deny }
+    });
+    const nextWindow = createTelemetry(context, {
+        vscodeApi: vscodeStub,
+        autoFlushMs: 0,
+        getSessionKey: () => currentToken,
+        getInstalledExtensions: () => [],
+        fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) })
+    });
+    assert.deepEqual(await nextWindow.pullExtensionPolicy(), { status: 'unavailable', policy: expectedPolicy });
+    nextWindow.dispose();
 
     // A 401 for a request that started before the key changed must not drop the new session's cache.
     policyMode = 'denied';
@@ -426,29 +465,27 @@ test('telemetry flush omits the session key and extensions when the key is empty
     assert.deepEqual(await failedRefresh, { status: 'signed_out', policy: null });
 });
 
-test('audit cycle uninstalls workspace-denied extension and skips workspace-allowed advisory match', async () => {
+/**
+ * Loads extension.js against a fake editor and advisory feed. Change `state`
+ * between scans; `setAdvisories` also drops the on-disk advisory cache.
+ */
+function loadAuditHarness({ extensions, policy, advisories = [], removalMode = 'auto', allowlist = [] }) {
     const Module = require('module');
     const fs = require('fs');
     const os = require('os');
     const path = require('path');
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devguard-org-policy-'));
+    const state = { removalMode, allowlist, policy, advisoryEntries: advisories, syncThrows: false };
     const uninstalled = [];
     const warnings = [];
-    let removalMode = 'warn';
+    const output = [];
     const fakeVscode = {
-        extensions: {
-            all: [
-                { id: 'Denied.Ext', packageJSON: { version: '1.0.0' } },
-                { id: 'Allowed.ByOrg', packageJSON: { version: '2.0.0' } },
-                { id: 'Both.InPolicy', packageJSON: { version: '3.0.0' } },
-                { id: 'yeeth.dev-guard', packageJSON: { version: '0.1.4' } }
-            ]
-        },
+        extensions: { all: extensions },
         workspace: {
             getConfiguration: () => ({
                 get: (key, fallback) => {
-                    if (key === 'removalMode') return removalMode;
-                    if (key === 'allowlist') return ['Denied.Ext']; // local allowlist must NOT override workspace deny
+                    if (key === 'removalMode') return state.removalMode;
+                    if (key === 'allowlist') return state.allowlist;
                     return fallback;
                 }
             })
@@ -475,9 +512,9 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
             return {
                 mergeAdvisories: (a, b) => [...a, ...b],
                 fetchPkgscanAdvisories: async () => {
-                    if (syncThrows) throw new Error('advisory sync failed');
+                    if (state.syncThrows) throw new Error('advisory sync failed');
                     return {
-                        entries: advisoryEntries,
+                        entries: state.advisoryEntries,
                         rawItems: [],
                         etag: null,
                         minWaitMs: 0
@@ -492,7 +529,6 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
     Module._load = originalLoad;
 
     const store = new Map();
-    let syncThrows = false;
     const context = {
         extension: { id: 'Yeeth.Dev-Guard' },
         extensionPath: tmpDir,
@@ -502,27 +538,57 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
         }
     };
     const events = [];
-    let advisoryEntries = [
-        { extensionId: 'allowed.byorg', version: '*', severity: 'critical', registry: null }
-    ];
-    const workspacePolicy = parseExtensionPolicy({
-        extensionPolicy: {
-            allow: ['allowed.byorg', 'both.inpolicy'],
-            deny: ['denied.ext', 'both.inpolicy', 'yeeth.dev-guard'],
-            remove: ['Denied.Ext', 'Both.InPolicy', 'yeeth.dev-guard']
-        }
-    });
     const telemetry = {
         record: (name, props) => events.push({ name, props }),
         flush: async () => {},
         hasSessionKey: () => true,
-        pullExtensionPolicy: async () => ({ status: 'ok', policy: workspacePolicy })
+        pullExtensionPolicy: async () => ({ status: 'ok', policy: state.policy })
     };
     const auditEvents = [];
     const audit = { record: event => auditEvents.push(event) };
+    return {
+        state, vscode: fakeVscode, tmpDir, uninstalled, warnings, output, events, auditEvents,
+        setAdvisories(entries) {
+            state.advisoryEntries = entries;
+            fs.rmSync(path.join(tmpDir, '.pkgscan-advisories-cache.json'), { force: true });
+        },
+        scan(trigger = 'manual', withTelemetry = telemetry, hooks = {}) {
+            const channel = { show() {}, appendLine: line => output.push(line) };
+            return checkAndReportMaliciousExtensions(context, withTelemetry, channel, trigger, null, audit, hooks);
+        },
+        dispose() {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    };
+}
+
+test('audit cycle uninstalls workspace-denied extension and skips an advisory the workspace overrides', async () => {
+    const workspacePolicy = parseExtensionPolicy({
+        extensionPolicy: {
+            allow: [{ id: 'allowed.byorg', advisoryOverrides: ['adv-allowed-1'] }, 'both.inpolicy'],
+            deny: ['denied.ext', 'both.inpolicy', 'yeeth.dev-guard'],
+            remove: ['Denied.Ext', 'Both.InPolicy', 'yeeth.dev-guard']
+        }
+    });
+    const h = loadAuditHarness({
+        extensions: [
+            { id: 'Denied.Ext', packageJSON: { version: '1.0.0' } },
+            { id: 'Allowed.ByOrg', packageJSON: { version: '2.0.0' } },
+            { id: 'Both.InPolicy', packageJSON: { version: '3.0.0' } },
+            { id: 'yeeth.dev-guard', packageJSON: { version: '0.1.4' } }
+        ],
+        policy: workspacePolicy,
+        advisories: [
+            { id: 'adv-allowed-1', extensionId: 'allowed.byorg', version: '*', severity: 'critical', registry: null }
+        ],
+        removalMode: 'warn',
+        // The local allowlist must not override the workspace deny list.
+        allowlist: ['Denied.Ext']
+    });
+    const { uninstalled, warnings, events, auditEvents } = h;
 
     try {
-        await checkAndReportMaliciousExtensions(context, telemetry, { show() {}, appendLine() {} }, 'manual', null, audit);
+        await h.scan();
 
         // Denied.Ext is uninstalled even though it was in local devGuard.allowlist;
         // Both.InPolicy is skipped because it is also in workspace allow.
@@ -537,15 +603,15 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
         assert.ok(events.some(e => e.name === 'policy_uninstalled'));
         // The scan finished even though the removal toast is still open.
         assert.ok(events.some(e => e.name === 'audit_completed'));
-        // Allowed.ByOrg matches the advisory feed, but workspace allow suppresses it.
+        // Allowed.ByOrg matches the advisory feed, but the workspace overrides that advisory.
         assert.equal(events.some(e => e.name === 'malicious_found'), false);
 
         // Advisory sync throws after the deny list has already been enforced.
-        syncThrows = true;
+        h.state.syncThrows = true;
         uninstalled.length = 0;
-        await checkAndReportMaliciousExtensions(context, telemetry, { show() {}, appendLine() {} }, 'manual', null, audit);
+        await h.scan();
         assert.deepEqual(uninstalled, ['Denied.Ext']);
-        syncThrows = false;
+        h.state.syncThrows = false;
 
         // The server is down, but the last good policy is still applied.
         events.length = 0;
@@ -557,7 +623,7 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
             hasSessionKey: () => true,
             pullExtensionPolicy: async () => ({ status: 'unavailable', policy: workspacePolicy })
         };
-        await checkAndReportMaliciousExtensions(context, cached, { show() {}, appendLine() {} }, 'manual', null, audit);
+        await h.scan('manual', cached);
         assert.deepEqual(uninstalled, ['Denied.Ext']);
 
         // A rejected key signs the editor out and does not uninstall from that response.
@@ -570,18 +636,14 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
             hasSessionKey: () => false,
             pullExtensionPolicy: async () => ({ status: 'unauthorized', policy: null, sessionKey: rejectedKey })
         };
-        await checkAndReportMaliciousExtensions(
-            context, rejectedTelemetry, { show() {}, appendLine() {} }, 'manual', null, audit,
-            { onSessionRejected: key => { rejected = key; } }
-        );
+        await h.scan('manual', rejectedTelemetry, { onSessionRejected: key => { rejected = key; } });
         assert.equal(rejected, rejectedKey);
         assert.deepEqual(uninstalled, []);
 
         // A clean signed-out change stays on the daily heartbeat. Signed in, it records now.
-        advisoryEntries = [
+        h.setAdvisories([
             { extensionId: 'not.installed', version: '*', severity: 'high', registry: null }
-        ];
-        fs.rmSync(path.join(tmpDir, '.pkgscan-advisories-cache.json'), { force: true });
+        ]);
         const heartbeats = [];
         const signedOutChange = {
             record: (name, props) => events.push({ name, props }),
@@ -591,7 +653,7 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
             pullExtensionPolicy: async () => ({ status: 'signed_out', policy: null })
         };
         events.length = 0;
-        await checkAndReportMaliciousExtensions(context, signedOutChange, { show() {}, appendLine() {} }, 'change', null, audit);
+        await h.scan('change', signedOutChange);
         assert.equal(events.some(e => e.name === 'audit_completed'), false);
         assert.ok(heartbeats.includes('audit_completed'));
 
@@ -602,39 +664,39 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
             hasSessionKey: () => true,
             pullExtensionPolicy: async () => ({ status: 'ok', policy: workspacePolicy })
         };
-        await checkAndReportMaliciousExtensions(context, signedInChange, { show() {}, appendLine() {} }, 'change', null, audit);
+        await h.scan('change', signedInChange);
         assert.ok(events.some(e => e.name === 'audit_completed'));
         assert.equal(heartbeats.length, 0);
 
         // A deny-list extension that also matches an advisory is uninstalled once.
-        removalMode = 'auto';
-        fakeVscode.extensions.all.push({ id: 'Feed.And.Deny', packageJSON: { version: '4.0.0' } });
+        h.state.removalMode = 'auto';
+        h.vscode.extensions.all.push({ id: 'Feed.And.Deny', packageJSON: { version: '4.0.0' } });
         workspacePolicy.deny.push({ id: 'feed.and.deny', registry: 'all' });
-        advisoryEntries = [
+        h.setAdvisories([
             { extensionId: 'feed.and.deny', version: '*', severity: 'critical', title: 'bad', registry: null }
-        ];
+        ]);
         uninstalled.length = 0;
         events.length = 0;
         auditEvents.length = 0;
-        await checkAndReportMaliciousExtensions(context, signedInChange, { show() {}, appendLine() {} }, 'manual', null, audit);
+        await h.scan('manual', signedInChange);
         assert.deepEqual(uninstalled, ['Denied.Ext', 'Feed.And.Deny']);
         assert.equal(events.filter(e => e.name === 'auto_uninstalled').length, 0);
         assert.equal(events.filter(e => e.name === 'malicious_found').length, 0);
         assert.equal(auditEvents.filter(e => e.type === 'removed' && e.id === 'Feed.And.Deny').length, 1);
 
         // A deny-list uninstall that keeps failing is retried every scan but reported once.
-        fakeVscode.extensions.all.push({ id: 'Stuck.Ext', packageJSON: { version: '5.0.0' } });
+        h.vscode.extensions.all.push({ id: 'Stuck.Ext', packageJSON: { version: '5.0.0' } });
         workspacePolicy.deny.push({ id: 'stuck.ext', registry: 'all' });
-        const executeCommand = fakeVscode.commands.executeCommand;
-        fakeVscode.commands.executeCommand = async (cmd, arg) => {
+        const executeCommand = h.vscode.commands.executeCommand;
+        h.vscode.commands.executeCommand = async (cmd, arg) => {
             await executeCommand(cmd, arg);
             if (arg === 'Stuck.Ext') throw new Error('another extension depends on it');
         };
         uninstalled.length = 0;
         warnings.length = 0;
         auditEvents.length = 0;
-        await checkAndReportMaliciousExtensions(context, signedInChange, { show() {}, appendLine() {} }, 'manual', null, audit);
-        await checkAndReportMaliciousExtensions(context, signedInChange, { show() {}, appendLine() {} }, 'poll', null, audit);
+        await h.scan('manual', signedInChange);
+        await h.scan('poll', signedInChange);
         assert.equal(uninstalled.filter(id => id === 'Stuck.Ext').length, 2);
         assert.deepEqual(
             auditEvents.filter(e => e.type === 'policy_failed'),
@@ -642,7 +704,76 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
         );
         assert.equal(warnings.filter(w => /could not uninstall/.test(w)).length, 1);
     } finally {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
+        h.dispose();
+    }
+});
+
+function workspaceAllow(allowEntry) {
+    return parseExtensionPolicy({ extensionPolicy: { allow: [allowEntry], deny: [], remove: [] } });
+}
+
+test('a malware advisory is flagged for a workspace-allowed extension until the admin overrides that advisory', async () => {
+    const h = loadAuditHarness({
+        extensions: [{ id: 'Allowed.ByOrg', packageJSON: { version: '2.0.0' } }],
+        policy: workspaceAllow('allowed.byorg'),
+        advisories: [{ id: 'adv-1', extensionId: 'allowed.byorg', version: '*', severity: 'critical', title: 'bad', registry: null }],
+        removalMode: 'warn'
+    });
+    try {
+        // Warn mode: reported, not uninstalled.
+        await h.scan();
+        assert.deepEqual(h.uninstalled, []);
+        assert.equal(h.events.filter(e => e.name === 'malicious_found').length, 1);
+        assert.ok(h.output.some(line => line.startsWith('- Allowed.ByOrg@2.0.0 [critical]')));
+
+        // Auto mode: uninstalled.
+        h.state.removalMode = 'auto';
+        await h.scan();
+        assert.deepEqual(h.uninstalled, ['Allowed.ByOrg']);
+
+        // The admin overrides adv-1.
+        h.state.policy = workspaceAllow({ id: 'allowed.byorg', advisoryOverrides: ['adv-1'] });
+        h.uninstalled.length = 0;
+        await h.scan();
+        assert.deepEqual(h.uninstalled, []);
+
+        // A new advisory is not covered by the old override, even when the
+        // overridden one is more severe.
+        h.setAdvisories([
+            { id: 'adv-1', extensionId: 'allowed.byorg', version: '*', severity: 'critical', title: 'bad', registry: null },
+            { id: 'adv-2', extensionId: 'allowed.byorg', version: '*', severity: 'high', title: 'worse', registry: null }
+        ]);
+        await h.scan();
+        assert.deepEqual(h.uninstalled, ['Allowed.ByOrg']);
+
+        // An advisory without an id can never be overridden.
+        h.setAdvisories([
+            { id: null, extensionId: 'allowed.byorg', version: '*', severity: 'high', title: 'no id', registry: null }
+        ]);
+        h.uninstalled.length = 0;
+        await h.scan();
+        assert.deepEqual(h.uninstalled, ['Allowed.ByOrg']);
+    } finally {
+        h.dispose();
+    }
+});
+
+test('an advisory override applies only to installs from the marketplace its allow entry names', async () => {
+    const h = loadAuditHarness({
+        extensions: [{ id: 'Shared.Ext', registry: 'vscode-marketplace', packageJSON: { version: '1.0.0' } }],
+        policy: workspaceAllow({ id: 'shared.ext', registry: 'openvsx', advisoryOverrides: ['adv-1'] }),
+        advisories: [{ id: 'adv-1', extensionId: 'shared.ext', version: '*', severity: 'critical', title: 'bad', registry: null }]
+    });
+    try {
+        await h.scan();
+        assert.deepEqual(h.uninstalled, ['Shared.Ext']);
+
+        h.state.policy = workspaceAllow({ id: 'shared.ext', registry: 'vscode-marketplace', advisoryOverrides: ['adv-1'] });
+        h.uninstalled.length = 0;
+        await h.scan();
+        assert.deepEqual(h.uninstalled, []);
+    } finally {
+        h.dispose();
     }
 });
 

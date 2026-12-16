@@ -27,7 +27,7 @@ const {
     buildSignInUrl,
     parseAuthCallbackQuery,
     policyRemovals,
-    extensionAllowedByWorkspace
+    workspaceOverridesAdvisory
 } = require('./orgPolicy');
 const {
     loadSyncState,
@@ -1097,9 +1097,11 @@ async function getPkgscanAdvisories(context, { trigger = 'poll', registry = null
 
 /**
  * Matches installed extensions against advisory entries by ID, version,
- * marketplace registry, and target platform.
+ * marketplace registry, and target platform. Advisories the workspace
+ * overrides are dropped before the worst one is picked, so an override
+ * never hides another advisory for the same extension.
  */
-function findMatchingAdvisories(extensions, entries, provenanceMap, editorRegistry) {
+function findMatchingAdvisories(extensions, entries, provenanceMap, editorRegistry, orgPolicy = null) {
     const byId = new Map();
     for (const entry of entries) {
         if (!entry || !entry.extensionId) continue;
@@ -1118,7 +1120,9 @@ function findMatchingAdvisories(extensions, entries, provenanceMap, editorRegist
         const extProv = provenanceMap.get(extension.id.toLowerCase());
         const applicable = candidates.filter(entry => {
             const versionOk = entry.version === '*' || !installedVersion || entry.version === installedVersion;
-            return versionOk && isRegistryAndPlatformMatch(entry, extension, extProv, editorRegistry);
+            return versionOk
+                && isRegistryAndPlatformMatch(entry, extension, extProv, editorRegistry)
+                && !workspaceOverridesAdvisory(orgPolicy, { extension, advisory: entry }, provenanceMap, editorRegistry);
         });
         if (applicable.length === 0) continue;
 
@@ -1246,15 +1250,8 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
         // Revoked ids that the advisory feed does not list are checked against
         // the pkgscan engine scan, so a package like Ackee is flagged again.
         const allow = readAllowlist(vscode);
-        if (orgPolicy) {
-            for (const ext of stillInstalled) {
-                if (extensionAllowedByWorkspace(orgPolicy, ext, provenanceMap, editorRegistry)) {
-                    allow.add(String(ext.id || '').toLowerCase());
-                }
-            }
-        }
         const matched = entries.length > 0
-            ? findMatchingAdvisories(stillInstalled, entries, provenanceMap, editorRegistry)
+            ? findMatchingAdvisories(stillInstalled, entries, provenanceMap, editorRegistry, orgPolicy)
             : [];
         const found = filterLiveFindings(matched, allow);
         const freshEngineFlags = await appendRevokedEngineThreats(found, stillInstalled, allow, editorRegistry, audit);

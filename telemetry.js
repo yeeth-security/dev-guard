@@ -351,8 +351,8 @@ function createTelemetry(context, options = {}) {
         try {
             const raw = context && context.globalState ? context.globalState.get(POLICY_CACHE_KEY) : null;
             if (!raw || typeof raw !== 'object' || typeof raw.tokenHash !== 'string') return null;
-            const policy = raw.policy && typeof raw.policy === 'object' ? raw.policy : null;
-            return { tokenHash: raw.tokenHash, policy };
+            // A cache written by an older version can lack fields the current parser adds.
+            return { tokenHash: raw.tokenHash, policy: parseExtensionPolicy({ extensionPolicy: raw.policy }) };
         } catch (_error) {
             return null;
         }
