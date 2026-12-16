@@ -2,6 +2,13 @@
 
 Notable changes to Dev-Guard, newest first. Dates are the Open VSX publish dates. 0.0.7 and 0.0.8 were never published. Their changes shipped in 0.1.0's predecessor, 0.0.9.
 
+## [Unreleased]
+
+### Added
+- Sign in to a pkgscan.dev workspace from the side pane or **Dev-Guard: Sign in to pkgscan.dev**. While signed in, DevGuard shares the installed extension list and a hashed machine ID with the workspace and applies its allow/deny list.
+- Extensions on the workspace deny list are uninstalled on every scan, whatever `devGuard.removalMode` and `devGuard.allowlist` say. Workspace-allowed extensions are not flagged.
+- A one-time "install at your own risk" approval reads **Allowed once** in the audit log.
+
 ## [0.1.3] - 2026-12-13
 
 ### Changed

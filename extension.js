@@ -213,8 +213,6 @@ function activate(context) {
                 return {
                     id: ext.id,
                     packageJSON: ext.packageJSON,
-                    isEnabled: ext.isEnabled,
-                    enabled: ext.enabled,
                     installedAt: times.get(String(ext.id || '').toLowerCase()) || null,
                     sha256: meta && meta.hash,
                     source: meta && meta.source,
@@ -307,7 +305,12 @@ function activate(context) {
         history,
         audit,
         telemetry,
-        getStatus: () => ({ ...getPaneStatus(context, proxyController), signedIn: Boolean(sessionKey) }),
+        getStatus: () => ({
+            ...getPaneStatus(context, proxyController),
+            signedIn: Boolean(sessionKey),
+            // The installed extension list rides on telemetry requests.
+            inventorySync: telemetry.isEnabled()
+        }),
         onSignIn: () => startBrowserSignIn(),
         onSignOut: () => signOutSession(),
         getFileThreats: () => latestFileThreats,
@@ -477,7 +480,7 @@ function activate(context) {
     const uriHandler = typeof vscode.window?.registerUriHandler === 'function'
         ? vscode.window.registerUriHandler({
             handleUri: async uri => {
-                if (!uri || (uri.path && uri.path !== '/auth' && uri.path !== 'auth')) return;
+                if (!uri || uri.path !== '/auth') return;
                 const parsed = parseAuthCallbackQuery(uri.query, pendingAuthState);
                 if (!parsed.ok) {
                     void vscode.window.showErrorMessage?.('DevGuard: sign-in callback could not be verified. Please try signing in again.');
@@ -703,6 +706,9 @@ const removedThisSession = new Set();
 // after the extension has already dropped off the installed list.
 let pendingReloadNotice = null;
 
+/** Audit log detail for each removal action. */
+const REMOVAL_DETAIL = { auto: 'auto', manual: 'on request', policy: 'workspace deny list' };
+
 /**
  * Records an uninstall in the session set, the removed history, and the audit log.
  * The pane refresh that follows drops the extension from Extension threats.
@@ -724,7 +730,7 @@ function noteExtensionRemoved(history, audit, items, action) {
             type: 'removed',
             id: item.extension.id,
             version: (item.extension.packageJSON && item.extension.packageJSON.version) || 'unknown',
-            detail: action === 'auto' ? 'auto' : 'on request'
+            detail: REMOVAL_DETAIL[action]
         });
     }
 }
@@ -997,9 +1003,10 @@ function classifySource(source) {
 
 /**
  * Uninstalls extensions the workspace deny list still sees on this machine.
- * The local allowlist does not override that list. A workspace allow entry does.
+ * Workspace policy always wins: this ignores `devGuard.removalMode` and the
+ * local allowlist. Only a workspace allow entry keeps a denied extension.
  */
-async function enforceOrgDenyList(policy, telemetry) {
+async function enforceOrgDenyList(policy, telemetry, history, audit) {
     const installed = (vscode.extensions.all || []).filter(ext => isStillOnDisk(ext));
     const targets = policyRemovals(installed, policy);
     if (targets.length === 0) return;
@@ -1007,15 +1014,20 @@ async function enforceOrgDenyList(policy, telemetry) {
         extension,
         advisory: { severity: 'high', title: 'Denied by the workspace extension list' }
     }));
-    const { removed } = await uninstallFindings(vscode, findings, telemetry, 'uninstall_clicked');
-    if (!removed || removed.length === 0) return;
-    const choice = await vscode.window.showWarningMessage(
+    const { removed } = await uninstallFindings(vscode, findings, telemetry, 'policy_uninstalled');
+    if (removed.length === 0) return;
+    noteExtensionRemoved(history, audit, removed, 'policy');
+    // Not awaited: the toast resolves only when the user closes it, and the
+    // advisory check that follows must not wait for that.
+    void vscode.window.showWarningMessage(
         `DevGuard removed ${removed.length} extension${removed.length === 1 ? '' : 's'} on your workspace deny list. Reload the window to finish.`,
         'Reload Window'
-    );
-    if (choice === 'Reload Window') {
-        await vscode.commands.executeCommand('workbench.action.reloadWindow');
-    }
+    ).then(choice => {
+        if (choice === 'Reload Window') {
+            telemetry?.record('reload_clicked', { from: 'policy_toast' });
+            void vscode.commands.executeCommand('workbench.action.reloadWindow');
+        }
+    });
 }
 
 /**
@@ -1056,11 +1068,12 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
         // which auto mode removes again every time.
         // Revoked ids that the advisory feed does not list are checked against
         // the pkgscan engine scan, so a package like Ackee is flagged again.
-        const orgPolicy = await telemetry?.pullExtensionPolicy?.().catch(() => null);
-        const orgAllow = new Set((orgPolicy && orgPolicy.allow || []).map(id => String(id).toLowerCase()));
-        if (orgPolicy) await enforceOrgDenyList(orgPolicy, telemetry);
+        const orgPolicy = await telemetry?.pullExtensionPolicy?.();
         const allow = readAllowlist(vscode);
-        for (const id of orgAllow) allow.add(id);
+        if (orgPolicy) {
+            await enforceOrgDenyList(orgPolicy, telemetry, history, audit);
+            for (const id of orgPolicy.allow) allow.add(id);
+        }
         const matched = entries.length > 0
             ? findMatchingAdvisories(allExtensions, entries, provenanceMap, editorRegistry)
             : [];
@@ -1088,7 +1101,9 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
         // Avoid blasting identical clean poll events every 5 minutes (288x/day per open window).
         // Always record immediately when findings exist, when the feed is stale, or on manual/install checks;
         // for clean background/startup polls, record at most once per 24h heartbeat.
-        if (found.length > 0 || stale || trigger === 'manual' || trigger === 'install' || trigger === 'unallow') {
+        // `change` (an uninstall, usually) also records now: the request carries the
+        // installed list, and a signed-in workspace should not see a day-old one.
+        if (found.length > 0 || stale || trigger === 'manual' || trigger === 'install' || trigger === 'change' || trigger === 'unallow') {
             telemetry?.record('audit_completed', auditProps);
             telemetry?.record('poll_completed', pollProps);
         } else if (typeof telemetry?.recordOnce === 'function') {

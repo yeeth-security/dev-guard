@@ -5,6 +5,7 @@ const {
     installationFingerprint,
     buildSignInUrl,
     parseAuthCallbackQuery,
+    parseExtensionPolicy,
     policyRemovals,
     installedExtensionPayload
 } = require('../orgPolicy');
@@ -59,6 +60,22 @@ test('auth URI callback verifies CSRF state and extracts session key', () => {
     );
 });
 
+test('auth URI callback is refused when this window started no sign-in', () => {
+    for (const query of ['key=attacker_key', 'key=attacker_key&state=', 'key=attacker_key&state=guess']) {
+        assert.deepEqual(parseAuthCallbackQuery(query, ''), { ok: false, reason: 'state_mismatch' });
+    }
+});
+
+test('a malformed policy body yields empty lists instead of throwing', () => {
+    assert.equal(parseExtensionPolicy(null), null);
+    assert.equal(parseExtensionPolicy({ extensionPolicy: 'deny-all' }), null);
+    const policy = parseExtensionPolicy({
+        extensionPolicy: { allow: 'ok.ext', deny: ['Evil.Ext', 42, '../x', null], remove: { id: 'a.b' } }
+    });
+    assert.deepEqual([...policy.allow], []);
+    assert.deepEqual([...policy.deny], ['evil.ext']);
+});
+
 test('setup section renders Sign in when signed out and Sign out when signed in', () => {
     const signedOut = renderParts({ status: { signedIn: false }, runs: [] }).setup;
     assert.ok(signedOut.includes('id="signIn"'));
@@ -68,6 +85,9 @@ test('setup section renders Sign in when signed out and Sign out when signed in'
     const signedIn = renderParts({ status: { signedIn: true }, runs: [] }).setup;
     assert.ok(signedIn.includes('id="signOut"'));
     assert.ok(signedIn.includes('Signed in to pkgscan.dev'));
+    assert.ok(signedIn.includes('Sharing installed extensions'));
+    const telemetryOff = renderParts({ status: { signedIn: true, inventorySync: false }, runs: [] }).setup;
+    assert.ok(telemetryOff.includes('Telemetry is off, so your installed extensions are not shared'));
     assert.ok(!signedIn.includes('id="signIn"'));
 });
 
@@ -77,11 +97,13 @@ test('deny list removals skip the allow list and builtin extensions', () => {
         { id: 'ok.ext', packageJSON: { version: '2.0.0' } },
         { id: 'vscode.git', packageJSON: { isBuiltin: true, version: '1.0.0' } }
     ];
-    const removals = policyRemovals(installed, {
-        allow: ['ok.ext'],
-        deny: ['evil.ext', 'ok.ext'],
-        remove: ['evil.ext', 'ok.ext', 'vscode.git']
-    });
+    const removals = policyRemovals(installed, parseExtensionPolicy({
+        extensionPolicy: {
+            allow: ['ok.ext'],
+            deny: ['evil.ext', 'ok.ext'],
+            remove: ['evil.ext', 'ok.ext', 'vscode.git']
+        }
+    }));
     assert.deepEqual(removals.map(ext => ext.id), ['evil.ext']);
 });
 
@@ -97,7 +119,7 @@ test('installed payload keeps id, version, enablement, install date, hash, and s
             source: 'gallery',
             registry: 'cursor-marketplace'
         },
-        { id: 'gone.ext', packageJSON: { version: '1.0.0' }, isEnabled: false, source: 'unknown', sha256: 'nope' },
+        { id: 'gone.ext', packageJSON: { version: '1.0.0' }, source: 'unknown', sha256: 'nope' },
         { id: 'local.vsix', packageJSON: { version: '1.0.0' }, source: 'vsix', registry: 'vscode-marketplace' },
         { id: '../secret', packageJSON: { version: '1' } }
     ]);
@@ -111,7 +133,7 @@ test('installed payload keeps id, version, enablement, install date, hash, and s
             source: 'gallery',
             registry: 'cursor-marketplace'
         },
-        { id: 'gone.ext', version: '1.0.0', enabled: false },
+        { id: 'gone.ext', version: '1.0.0', enabled: true },
         { id: 'local.vsix', version: '1.0.0', enabled: true, source: 'vsix' }
     ]);
 });
@@ -220,11 +242,7 @@ test('telemetry flush omits seatToken and extensions when token is empty, and at
     assert.match(requests[2].url, /\/api\/telemetry\/dev-guard\/policy$/);
     assert.equal(requests[2].headers.authorization, 'Bearer seat_test_token_123');
     assert.equal(requests[2].headers['x-devguard-fingerprint'], installationFingerprint('machine-a', 'Cursor'));
-    assert.deepEqual(policy, {
-        allow: ['allowed.ext'],
-        deny: ['denied.ext'],
-        remove: ['Denied.Ext']
-    });
+    assert.deepEqual(policy, { allow: new Set(['allowed.ext']), deny: new Set(['denied.ext']) });
 });
 
 test('audit cycle uninstalls workspace-denied extension and skips workspace-allowed advisory match', async () => {
@@ -255,7 +273,8 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
         window: {
             showErrorMessage: () => new Promise(() => {}),
             showInformationMessage: () => Promise.resolve(undefined),
-            showWarningMessage: async msg => { warnings.push(msg); return undefined; }
+            // Never resolves, like a toast the user has not closed. The scan must go on.
+            showWarningMessage: msg => { warnings.push(msg); return new Promise(() => {}); }
         },
         env: { appRoot: tmpDir, appName: 'Test', uriScheme: 'test' },
         commands: {
@@ -300,21 +319,32 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
     const telemetry = {
         record: (name, props) => events.push({ name, props }),
         flush: async () => {},
-        pullExtensionPolicy: async () => ({
-            allow: ['allowed.byorg', 'both.inpolicy'],
-            deny: ['denied.ext', 'both.inpolicy'],
-            remove: ['Denied.Ext', 'Both.InPolicy']
+        pullExtensionPolicy: async () => parseExtensionPolicy({
+            extensionPolicy: {
+                allow: ['allowed.byorg', 'both.inpolicy'],
+                deny: ['denied.ext', 'both.inpolicy'],
+                remove: ['Denied.Ext', 'Both.InPolicy']
+            }
         })
     };
+    const auditEvents = [];
+    const audit = { record: event => auditEvents.push(event) };
 
     try {
-        await checkAndReportMaliciousExtensions(context, telemetry, { show() {}, appendLine() {} }, 'manual');
+        await checkAndReportMaliciousExtensions(context, telemetry, { show() {}, appendLine() {} }, 'manual', null, audit);
 
         // Denied.Ext is uninstalled even though it was in local devGuard.allowlist;
         // Both.InPolicy is skipped because it is also in workspace allow.
         assert.deepEqual(uninstalled, ['Denied.Ext']);
         assert.equal(warnings.length, 1);
         assert.match(warnings[0], /DevGuard removed 1 extension on your workspace deny list/);
+        assert.deepEqual(
+            auditEvents.filter(e => e.type === 'removed'),
+            [{ type: 'removed', id: 'Denied.Ext', version: '1.0.0', detail: 'workspace deny list' }]
+        );
+        assert.ok(events.some(e => e.name === 'policy_uninstalled'));
+        // The scan finished even though the removal toast is still open.
+        assert.ok(events.some(e => e.name === 'audit_completed'));
         // Allowed.ByOrg matches the advisory feed, but workspace allow suppresses it.
         assert.equal(events.some(e => e.name === 'malicious_found'), false);
     } finally {

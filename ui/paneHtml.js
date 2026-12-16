@@ -146,15 +146,17 @@ function renderMarketplace(s) {
 
 /** Workspace account field: lets the user sign in to pkgscan.dev via the external browser. */
 function renderAccount(s) {
-    const signedIn = Boolean(s.signedIn);
-    if (signedIn) {
+    if (s.signedIn) {
+        const hint = s.inventorySync === false
+            ? 'Applying workspace policy. Telemetry is off, so your installed extensions are not shared.'
+            : 'Sharing installed extensions and applying workspace policy';
         return `<div class="field"><div class="field__row"><span class="field__label">Workspace</span><button type="button" id="signOut" class="link link--sm">Sign out</button></div>
           <div class="field__value ok">Signed in to pkgscan.dev</div>
-          <div class="hint">Syncing installed extensions &amp; workspace policy</div></div>`;
+          <div class="hint">${hint}</div></div>`;
     }
     return `<div class="field"><div class="field__row"><span class="field__label">Workspace</span><button type="button" id="signIn" class="link link--sm">Sign in ↗</button></div>
       <div class="field__value">Not signed in</div>
-      <div class="hint">Sign in through your browser to sync workspace extension policy</div></div>`;
+      <div class="hint">Sign in through your browser to apply your workspace's extension policy. The workspace sees your installed extensions and can remove ones on its deny list.</div></div>`;
 }
 
 /** Setup card: stacked label-over-control blocks (works at any width). */

@@ -5,8 +5,13 @@
  *   Gives us aggregate, per-install (`installId`) insight into what protects
  *   users in the field — such as editor health check posture, blocked malicious
  *   downloads, unscanned extension warnings/refusals, and pkgscan.dev report
- *   views — without ever collecting file paths or machine identifiers, and
- *   without blasting duplicate state events to the server.
+ *   views — without ever collecting file paths, and without blasting
+ *   duplicate state events to the server.
+ *
+ *   Signed out, nothing identifies the machine. Once the user signs in to a
+ *   pkgscan.dev workspace, each flush also carries the session key, a hash of
+ *   the editor's machine id, and the installed extension list, so the
+ *   workspace can apply its allow/deny list.
  *
  * Deduplication model:
  *   - `recordState(stateKey, name, props)`: Persists a hash of `props` in
@@ -23,9 +28,17 @@
 const vscode = require('vscode');
 const crypto = require('crypto');
 const os = require('os');
-const { policyEndpoint, installedExtensionPayload, installationFingerprint } = require('./orgPolicy');
+const {
+    DEFAULT_ENDPOINT,
+    EXTENSION_ID,
+    EXTENSION_VERSION,
+    SESSION_KEY_MAX,
+    policyEndpoint,
+    installedExtensionPayload,
+    installationFingerprint,
+    parseExtensionPolicy
+} = require('./orgPolicy');
 
-const DEFAULT_ENDPOINT = 'https://www.pkgscan.dev/api/telemetry/dev-guard';
 const INSTALL_ID_KEY = 'devGuard.installId';
 const NOTICE_KEY = 'devGuard.telemetryNoticeVersion';
 const STATE_HASHES_KEY = 'devGuard.telemetryStateHashes';
@@ -40,8 +53,8 @@ const DEFAULT_ONCE_TTL_MS = 24 * 60 * 60 * 1000;
 
 /** Strict validators for identifier props so free-form text cannot leak. */
 const PROP_VALUE_VALIDATORS = {
-    extension_id: /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/,
-    installed_version: /^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/
+    extension_id: EXTENSION_ID,
+    installed_version: EXTENSION_VERSION
 };
 
 /** Buckets an extension count so raw inventory sizes are not transmitted. */
@@ -275,7 +288,7 @@ function createTelemetry(context, options = {}) {
     function readSeatToken() {
         if (typeof options.getSeatToken !== 'function') return '';
         try {
-            return String(options.getSeatToken() || '').trim().slice(0, 96);
+            return String(options.getSeatToken() || '').trim().slice(0, SESSION_KEY_MAX);
         } catch (_error) {
             return '';
         }
@@ -296,8 +309,7 @@ function createTelemetry(context, options = {}) {
                 signal: controller.signal
             });
             if (!response.ok) return null;
-            const body = await response.json();
-            return body && body.extensionPolicy ? body.extensionPolicy : null;
+            return parseExtensionPolicy(await response.json());
         } catch (_error) {
             return null;
         } finally {
@@ -305,7 +317,7 @@ function createTelemetry(context, options = {}) {
         }
     }
 
-    return { record, recordState, recordOnce, flush, pullExtensionPolicy, showNoticeOnce, dispose };
+    return { isEnabled, record, recordState, recordOnce, flush, pullExtensionPolicy, showNoticeOnce, dispose };
 }
 
 module.exports = { createTelemetry, bucketCount, bucketDuration, sanitizeProps, stateFingerprint };

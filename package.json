@@ -82,7 +82,7 @@
                 "devGuard.telemetry.enabled": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Send pseudonymous usage statistics to pkgscan.dev. When a malicious extension is found, its ID and installed version are included. No file paths are collected. Respects VS Code's global telemetry setting."
+                    "description": "Send pseudonymous usage statistics to pkgscan.dev. When a malicious extension is found, its ID and installed version are included. No file paths are collected. While you are signed in to a pkgscan.dev workspace, your installed extension list and a hashed machine ID are also sent. Respects VS Code's global telemetry setting."
                 },
                 "devGuard.removalMode": {
                     "type": "string",
@@ -97,7 +97,7 @@
                         "Show a warning notification only; never uninstall automatically."
                     ],
                     "default": "auto",
-                    "description": "How dev-guard responds when an installed extension matches a malicious advisory from the pkgscan.dev advisories feed."
+                    "description": "How dev-guard responds when an installed extension matches a malicious advisory from the pkgscan.dev advisories feed. Does not apply to a workspace deny list: while you are signed in to a pkgscan.dev workspace, extensions on its deny list are always uninstalled."
                 },
                 "devGuard.marketplace": {
                     "type": "string",
@@ -115,7 +115,7 @@
                         "type": "string"
                     },
                     "default": [],
-                    "description": "Extension IDs (publisher.name) that dev-guard must never flag or uninstall, even if they match a malicious advisory. In auto mode a flagged extension is removed again every time it is reinstalled until its ID is listed here."
+                    "description": "Extension IDs (publisher.name) that dev-guard must never flag or uninstall, even if they match a malicious advisory. In auto mode a flagged extension is removed again every time it is reinstalled until its ID is listed here. A workspace deny list overrides this setting while you are signed in to a pkgscan.dev workspace."
                 },
                 "devGuard.allowedFiles": {
                     "type": "array",

@@ -16,10 +16,7 @@ const SESSION_KEY_MAX = 96;
 const SESSION_SECRET_KEY = 'devGuard.sessionKey';
 
 function policyEndpoint(telemetryEndpoint) {
-    return String(telemetryEndpoint || DEFAULT_ENDPOINT).replace(
-        /\/telemetry\/dev-guard\/?$/,
-        '/telemetry/dev-guard/policy'
-    );
+    return `${String(telemetryEndpoint || DEFAULT_ENDPOINT).replace(/\/+$/, '')}/policy`;
 }
 
 /**
@@ -40,13 +37,15 @@ function buildSignInUrl(telemetryEndpoint, redirectUri, state) {
 
 /**
  * Extracts and validates the session key from a `<scheme>://yeeth.dev-guard/auth?...`
- * URI callback. Requires `state` to match when `expectedState` is non-empty.
+ * URI callback. `state` must equal the value this window generated for its
+ * own sign-in. With no sign-in pending every callback is refused, so a link
+ * on a web page cannot sign the user into someone else's workspace.
  * Accepts `key`, `sessionKey`, `seatToken`, or `token` query parameters.
  */
-function parseAuthCallbackQuery(query, expectedState = '') {
+function parseAuthCallbackQuery(query, expectedState) {
     const params = new URLSearchParams(String(query || ''));
     const state = params.get('state') || '';
-    if (expectedState && state !== expectedState) {
+    if (!expectedState || state !== expectedState) {
         return { ok: false, reason: 'state_mismatch' };
     }
     const rawKey = (
@@ -70,13 +69,6 @@ function installationFingerprint(machineId, appName) {
     const app = String(appName || '').trim().toLowerCase();
     if (!machine || !app) return null;
     return crypto.createHash('sha256').update(`devguard-install\n${machine}\n${app}`).digest('hex');
-}
-
-function extensionEnabled(ext) {
-    if (!ext) return false;
-    if (typeof ext.isEnabled === 'boolean') return ext.isEnabled;
-    if (typeof ext.enabled === 'boolean') return ext.enabled;
-    return true;
 }
 
 /** Install times from the editor's extensions.json, keyed by lowercase id. */
@@ -107,7 +99,8 @@ function installedExtensionPayload(extensions) {
         if (!EXTENSION_ID.test(id)) continue;
         const version = String((ext.packageJSON && ext.packageJSON.version) || ext.version || 'latest').slice(0, 32);
         if (!EXTENSION_VERSION.test(version)) continue;
-        const row = { id, version, enabled: extensionEnabled(ext) };
+        // The editor only lists enabled extensions, so every row is enabled.
+        const row = { id, version, enabled: true };
         const installedAt = typeof ext.installedAt === 'string' ? ext.installedAt : null;
         if (installedAt && Number.isFinite(Date.parse(installedAt))) row.installedAt = new Date(installedAt).toISOString();
         const sha = typeof ext.sha256 === 'string' ? ext.sha256.trim().toLowerCase() : '';
@@ -129,29 +122,49 @@ function installedExtensionPayload(extensions) {
     return out;
 }
 
+function extensionIdSet(list) {
+    const ids = new Set();
+    for (const id of Array.isArray(list) ? list : []) {
+        if (typeof id === 'string' && EXTENSION_ID.test(id)) ids.add(id.toLowerCase());
+    }
+    return ids;
+}
+
+/**
+ * Turns the server's policy body into `{ allow, deny }` sets of lowercase ids,
+ * or null when there is no policy. `deny` is the workspace list and `remove`
+ * is the server's hint for this machine. Both mean "uninstall if present".
+ */
+function parseExtensionPolicy(body) {
+    const policy = body && body.extensionPolicy;
+    if (!policy || typeof policy !== 'object') return null;
+    return {
+        allow: extensionIdSet(policy.allow),
+        deny: new Set([...extensionIdSet(policy.deny), ...extensionIdSet(policy.remove)])
+    };
+}
+
+/** Installed extensions the policy denies. A workspace allow entry wins over deny. */
 function policyRemovals(extensions, policy) {
-    const allow = new Set((policy && policy.allow || []).map(id => String(id).toLowerCase()));
-    // Deny is the workspace list. `remove` is the server's hint for this
-    // machine. Uninstall either when it is actually installed here.
-    const remove = new Set(
-        [...(policy && policy.deny || []), ...(policy && policy.remove || [])]
-            .map(id => String(id).toLowerCase())
-    );
     return (Array.isArray(extensions) ? extensions : []).filter(ext => {
         if (!ext || (ext.packageJSON && ext.packageJSON.isBuiltin)) return false;
         const id = String(ext.id || '').toLowerCase();
-        return id && remove.has(id) && !allow.has(id);
+        return policy.deny.has(id) && !policy.allow.has(id);
     });
 }
 
 module.exports = {
+    DEFAULT_ENDPOINT,
+    EXTENSION_ID,
+    EXTENSION_VERSION,
+    SESSION_KEY_MAX,
     SESSION_SECRET_KEY,
     policyEndpoint,
     installationFingerprint,
     buildSignInUrl,
     parseAuthCallbackQuery,
     installedExtensionPayload,
+    parseExtensionPolicy,
     policyRemovals,
-    loadInstallTimes,
-    extensionEnabled
+    loadInstallTimes
 };
