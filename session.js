@@ -103,15 +103,30 @@ function createSession({ secrets, exchangeCode, revoke, onDidChange, now = Date.
         const parsed = parseAuthCallbackQuery(query, state);
         if (!parsed.ok) return { status: 'invalid', reason: parsed.reason };
         const issued = await exchangeCode(parsed.code, state);
+        // Another completion may have stored this same key and cleared the pending
+        // sign-in. That key was kept: adopt it. Revoking it would sign the user out
+        // of the session the other callback just saved.
+        const adoptKept = async () => {
+            let stored = '';
+            try { stored = validKey(await secrets.get(SESSION_SECRET_KEY)); }
+            catch { return null; }
+            if (!issued || stored !== issued) return null;
+            if (await readPendingState() === state) await quietly(secrets.delete(PENDING_SIGN_IN_KEY));
+            const previous = key;
+            set(issued);
+            return { status: 'signed_in', previous };
+        };
         const result = await serial(async () => {
             // A sign-out in this window, or a newer Sign in click or sign-out in any window, replaced this attempt.
-            if (signOutRequests !== signOutsBefore || await readPendingState() !== state) return { status: 'abandoned' };
+            if (signOutRequests !== signOutsBefore || await readPendingState() !== state) {
+                return await adoptKept() || { status: 'abandoned' };
+            }
             if (!issued) return { status: 'refused' };
             const previous = key;
             try {
                 await secrets.store(SESSION_SECRET_KEY, issued);
             } catch (_error) {
-                return { status: 'not_saved', previous };
+                return await adoptKept() || { status: 'not_saved', previous };
             }
             if (signOutRequests !== signOutsBefore) {
                 // Sign out was clicked during the store. Secret storage has no

@@ -449,6 +449,13 @@ test('telemetry flush omits the session key and extensions when the key is empty
     assert.ok(JSON.stringify(truncated).length <= MAX_INVENTORY_JSON);
     const oneMore = { ...truncated, extensions: fullRows.slice(0, kept + 1) };
     assert.ok(JSON.stringify(oneMore).length > MAX_INVENTORY_JSON);
+
+    // The prefix is not the whole list. The next post sends the inventory again.
+    telemetry.record('audit_completed', { trigger: 'manual' });
+    await telemetry.flush();
+    const resent = requests[requests.length - 1].body;
+    assert.equal(resent.inventoryTruncated, true);
+    assert.deepEqual(resent.extensions, truncated.extensions);
     bigInventory = null;
 
     // Events queued while a flush is waiting are sent by that flush, not dropped.
@@ -479,8 +486,8 @@ test('telemetry flush omits the session key and extensions when the key is empty
     telemetry.record('audit_completed', { trigger: 'manual' });
     await telemetry.flush();
     assert.deepEqual(lastPost().extensions, [{ id: 'other.ext', version: '2.0.0', enabled: true }]);
+    // The failed batch is still queued, so the next flush sends it without a new event.
     postOk = true;
-    telemetry.record('audit_completed', { trigger: 'manual' });
     await telemetry.flush();
     assert.deepEqual(lastPost().extensions, [{ id: 'other.ext', version: '2.0.0', enabled: true }]);
     telemetry.record('audit_completed', { trigger: 'manual' });
@@ -1179,6 +1186,45 @@ test('a newer sign-in replaces an in-flight code exchange and revokes its key', 
     }
 });
 
+test('a failed inventory post is retried on the flush timer', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const vscodeStub = {
+        version: '1.100.0',
+        UIKind: { Desktop: 1, Web: 2 },
+        env: { appName: 'Cursor', isTelemetryEnabled: false, machineId: 'machine-a' },
+        workspace: { getConfiguration: () => ({ get: () => false }) }
+    };
+    delete require.cache[require.resolve('../telemetry')];
+    const { createTelemetry } = requireWithStubs({ vscode: vscodeStub }, () => require('../telemetry'));
+    const posts = [];
+    let postOk = false;
+    const telemetry = createTelemetry({
+        globalState: { get: () => undefined, update: async () => {} }
+    }, {
+        vscodeApi: vscodeStub,
+        autoFlushMs: 2000,
+        getSessionKey: () => NEW_KEY,
+        getInstalledExtensions: () => [{ id: 'good.ext', packageJSON: { version: '1.0.0' } }],
+        fetchImpl: async (_url, init) => {
+            posts.push(JSON.parse(init.body));
+            return { ok: postOk, status: postOk ? 200 : 503 };
+        }
+    });
+    telemetry.record('audit_completed', { trigger: 'manual' });
+    await telemetry.flush();
+    assert.equal(posts.length, 1);
+    assert.deepEqual(posts[0].extensions, [{ id: 'good.ext', version: '1.0.0', enabled: true }]);
+    postOk = true;
+    t.mock.timers.tick(2000);
+    await settle();
+    assert.equal(posts.length, 2);
+    assert.deepEqual(posts[1].extensions, posts[0].extensions);
+    t.mock.timers.tick(2000);
+    await settle();
+    assert.equal(posts.length, 2, 'an accepted inventory is not posted again');
+    telemetry.dispose();
+});
+
 test('with telemetry off, a signed-in window posts its inventory only when an event would have been sent', async () => {
     const vscodeStub = {
         version: '1.100.0',
@@ -1241,6 +1287,35 @@ test('a callback with no sign-in pending in any window is refused without contac
     } finally {
         ext.dispose();
     }
+});
+
+test('a second callback that loses the race keeps the key the first callback stored', async () => {
+    const secrets = fakeSecrets();
+    const revoked = [];
+    const releases = [];
+    const exchangeCode = () => new Promise(resolve => { releases.push(resolve); });
+    const sessions = [0, 1].map(() => createSession({
+        secrets,
+        exchangeCode,
+        revoke: async key => { revoked.push(key); return true; },
+        onDidChange: () => {}
+    }));
+    const state = await sessions[0].beginSignIn();
+    const query = `code=${SIGN_IN_CODE}&state=${state}`;
+    const first = sessions[0].completeSignIn(query);
+    await settle();
+    const second = sessions[1].completeSignIn(query);
+    await settle();
+    assert.equal(releases.length, 2);
+    releases[0](NEW_KEY);
+    await first;
+    releases[1](NEW_KEY);
+    const result = await second;
+    assert.equal(result.status, 'signed_in');
+    assert.equal(secrets.values.get(SESSION_SECRET_KEY), NEW_KEY);
+    assert.equal(sessions[0].current(), NEW_KEY);
+    assert.equal(sessions[1].current(), NEW_KEY);
+    assert.deepEqual(revoked, []);
 });
 
 test('a sign-in started in one window finishes in another, and every window picks up the key', async () => {

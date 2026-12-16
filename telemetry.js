@@ -11,8 +11,10 @@
  *   Signed out, nothing identifies the machine. Once the user signs in to a
  *   pkgscan.dev workspace, each flush also carries the session key and a hash
  *   of the editor's machine id, plus the installed extension list whenever it
- *   differs from the last one pkgscan accepted, so the workspace can apply its
- *   allow/deny list. That payload is sent even when
+ *   differs from the last full list pkgscan accepted, so the workspace can apply
+ *   its allow/deny list. A truncated list is only part of that, so it is sent
+ *   again. A post pkgscan did not accept is put back and retried on the next
+ *   flush. That payload is sent even when
  *   usage telemetry is off, until the user signs out: the allow/deny list
  *   cannot be applied without it. With telemetry off, a signed-in window posts
  *   it, with no events, only when an event would have been sent. That post
@@ -174,7 +176,9 @@ function createTelemetry(context, options = {}) {
     let disposed = false;
     // Set when telemetry is off but a signed-in workspace still needs the next post.
     let workspaceSyncDue = false;
-    // Digest of the session key and inventory pkgscan last accepted from this window.
+    // Digest of the session key and the extension rows pkgscan last accepted.
+    // A truncated post stores the prefix it sent, which is not the full list,
+    // so the next flush sends the inventory again.
     let acceptedInventory = null;
     // Loaded lazily. null after sign-out so a slow globalState delete cannot restore it.
     let policyCacheLoaded = false;
@@ -263,6 +267,11 @@ function createTelemetry(context, options = {}) {
         }
     }
 
+    function inventoryDigest(sessionKey, rows) {
+        return crypto.createHash('sha256').update(`${sessionKey}\n${JSON.stringify(rows)}`).digest('hex');
+    }
+
+    /** Resolves false when pkgscan did not accept the batch. The caller retries it. */
     async function postBatch(events) {
         const sessionKey = readSessionKey();
         const payload = {
@@ -281,13 +290,14 @@ function createTelemetry(context, options = {}) {
             payload.sessionKey = sessionKey;
             if (fingerprint) payload.fingerprint = fingerprint;
         }
-            let sentInventory = null;
+        let sentDigest = null;
         try {
             const rows = sessionKey ? readInventory() : null;
-            const digest = rows && crypto.createHash('sha256').update(`${sessionKey}\n${JSON.stringify(rows)}`).digest('hex');
+            const digest = rows && inventoryDigest(sessionKey, rows);
             // pkgscan keeps the last list it accepted when `extensions` is omitted.
+            // Compare against the full list. A stored prefix digest does not match,
+            // so a list that had to be cut is sent again.
             if (digest && digest !== acceptedInventory) {
-                sentInventory = digest;
                 payload.extensions = rows;
                 if (JSON.stringify(payload).length > MAX_INVENTORY_JSON) {
                     payload.extensions = [];
@@ -301,18 +311,26 @@ function createTelemetry(context, options = {}) {
                     }
                     payload.extensions = rows.slice(0, kept);
                 }
+                sentDigest = inventoryDigest(sessionKey, payload.extensions);
             }
             const response = await request(endpoint, {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify(payload)
             });
-            if (!response.ok) console.warn(`Telemetry request failed: ${response.status}`);
-            else if (sentInventory) acceptedInventory = sentInventory;
+            if (!response.ok) {
+                console.warn(`Telemetry request failed: ${response.status}`);
+                return false;
+            }
+            // Remember the rows that were sent. The prefix of a cut list is not
+            // the full inventory, so the next flush sends it again.
+            if (sentDigest) acceptedInventory = sentDigest;
+            return true;
         } catch (error) {
             if (!disposed) {
                 console.warn('Telemetry request failed:', error && error.name ? error.name : error);
             }
+            return false;
         }
     }
 
@@ -346,7 +364,15 @@ function createTelemetry(context, options = {}) {
             do {
                 workspaceSyncDue = false;
                 const events = isEnabled() ? queue.splice(0, MAX_QUEUE) : [];
-                if (events.length > 0 || hasSessionKey()) await postBatch(events);
+                if (events.length === 0 && !hasSessionKey()) continue;
+                const accepted = await postBatch(events);
+                if (accepted || disposed) continue;
+                // The batch left the queue before pkgscan answered. Put it back.
+                // A signed-in post with no events still has to be retried: that
+                // post is the inventory sync, and nothing else will send it.
+                if (events.length > 0) queue.unshift(...events);
+                workspaceSyncDue = true;
+                break;
             } while (!disposed && queue.length > 0 && isEnabled());
         })().finally(() => {
             flushPromise = null;
