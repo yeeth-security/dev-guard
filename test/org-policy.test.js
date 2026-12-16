@@ -150,8 +150,8 @@ test('setup section renders Sign in when signed out and Sign out when signed in'
     assert.ok(signedIn.includes('id="signOut"'));
     assert.ok(signedIn.includes('Signed in to pkgscan.dev'));
     assert.ok(signedIn.includes('Sharing installed extensions'));
-    const telemetryOff = renderParts({ status: { signedIn: true, inventorySync: false }, runs: [] }).setup;
-    assert.ok(telemetryOff.includes('Telemetry is off, so your installed extensions are not shared'));
+    const telemetryOff = renderParts({ status: { signedIn: true, usageTelemetry: false }, runs: [] }).setup;
+    assert.ok(telemetryOff.includes('Installed extensions and a hashed machine ID are still shared'));
     assert.ok(!signedIn.includes('id="signIn"'));
 });
 
@@ -300,6 +300,10 @@ test('telemetry flush omits the session key and extensions when the key is empty
             if (init.method === 'GET') {
                 if (policyMode === 'denied') return { ok: false, status: 401, json: async () => ({}) };
                 if (policyMode === 'down') return { ok: false, status: 503, json: async () => ({}) };
+                if (policyMode === 'blank') return { ok: true, status: 200, json: async () => ({}) };
+                if (policyMode === 'cleared') {
+                    return { ok: true, status: 200, json: async () => ({ extensionPolicy: { allow: [], deny: [], remove: [] } }) };
+                }
                 return {
                     ok: true,
                     status: 200,
@@ -359,6 +363,18 @@ test('telemetry flush omits the session key and extensions when the key is empty
     };
     assert.deepEqual(policy, { status: 'ok', policy: expectedPolicy });
     assert.equal(telemetry.hasSessionKey(), true);
+
+    // A 200 without a policy means the workspace has none. Later outages apply none either.
+    policyMode = 'blank';
+    assert.deepEqual(await telemetry.pullExtensionPolicy(), { status: 'ok', policy: null });
+    policyMode = 'down';
+    assert.deepEqual(await telemetry.pullExtensionPolicy(), { status: 'unavailable', policy: null });
+
+    // An explicit empty policy replaces the cache too.
+    policyMode = 'cleared';
+    assert.deepEqual(await telemetry.pullExtensionPolicy(), { status: 'ok', policy: { allow: [], deny: [] } });
+    policyMode = 'ok';
+    assert.deepEqual(await telemetry.pullExtensionPolicy(), { status: 'ok', policy: expectedPolicy });
 
     // A failed refresh reuses the last good policy for this session key.
     policyMode = 'down';
@@ -420,7 +436,7 @@ test('telemetry flush omits the session key and extensions when the key is empty
         source: 'gallery',
         registry: 'openvsx'
     }));
-    const fullRows = installedExtensionPayload(bigInventory);
+    const fullRows = installedExtensionPayload(bigInventory).sort((a, b) => a.id.localeCompare(b.id));
     telemetry.record('audit_completed', { trigger: 'manual' });
     await telemetry.flush();
     const truncated = requests[requests.length - 1].body;
@@ -918,6 +934,7 @@ function activateExtension({ secrets, fetchImpl }) {
             commands.get('devGuard.signIn')();
             return new URL(opened[opened.length - 1]).searchParams.get('state');
         },
+        signOut: () => commands.get('devGuard.signOut')(),
         callback: query => uriHandler.handleUri({ path: '/auth', query }),
         dispose: () => {
             extension.deactivate();
@@ -981,9 +998,15 @@ test('a sign-in callback trades its one-time code for the session key and stores
         await settle();
         const state = ext.signIn();
         await ext.callback(`code=${SIGN_IN_CODE}&state=${state}`);
-        assert.equal(requests.length, 1);
+        assert.equal(requests.length, 2);
         assert.match(requests[0].url, /\/session\/exchange$/);
         assert.deepEqual(JSON.parse(requests[0].init.body), { code: SIGN_IN_CODE, state });
+        // Editor telemetry is off. The signed-in workspace sync still posts the session and inventory.
+        const sync = JSON.parse(requests[1].init.body);
+        assert.equal(requests[1].init.method, 'POST');
+        assert.equal(sync.sessionKey, NEW_KEY);
+        assert.deepEqual(sync.events, []);
+        assert.ok(Array.isArray(sync.extensions));
         assert.equal(secrets.values.get(SESSION_SECRET_KEY), NEW_KEY);
         assert.deepEqual(ext.errors, []);
         assert.ok(ext.monitor.cycles.includes('manual'));
@@ -1018,7 +1041,7 @@ test('a refused code exchange keeps the previous session and asks the user to si
             if (/\/session\/exchange$/.test(url)) {
                 return { ok: false, status: 400, json: async () => ({ error: 'invalid_code' }) };
             }
-            policyAuth.push(init.headers.authorization);
+            if (init.method === 'GET' && /\/policy$/.test(url)) policyAuth.push(init.headers.authorization);
             return { ok: true, status: 200, json: async () => ({ extensionPolicy: { allow: [], deny: [], remove: [] } }) };
         }
     });
@@ -1034,6 +1057,129 @@ test('a refused code exchange keeps the previous session and asks the user to si
     } finally {
         ext.dispose();
     }
+});
+
+test('a sign-out during code exchange does not store the new key and revokes it', async () => {
+    let releaseExchange = () => {};
+    const revoked = [];
+    const secrets = fakeSecrets();
+    const ext = activateExtension({
+        secrets,
+        fetchImpl: async (url, init) => {
+            if (/\/session\/exchange$/.test(url)) {
+                await new Promise(resolve => { releaseExchange = resolve; });
+                return { ok: true, status: 200, json: async () => ({ sessionKey: NEW_KEY }) };
+            }
+            if (/\/sign-out$/.test(url)) revoked.push(init.headers.authorization);
+            return { ok: true, status: 200, json: async () => ({}) };
+        }
+    });
+    try {
+        await settle();
+        const state = ext.signIn();
+        const pending = ext.callback(`code=${SIGN_IN_CODE}&state=${state}`);
+        await settle();
+        await ext.signOut();
+        releaseExchange();
+        await pending;
+        await settle();
+        assert.equal(secrets.values.has(SESSION_SECRET_KEY), false);
+        assert.deepEqual(revoked, [`Bearer ${NEW_KEY}`]);
+        assert.deepEqual(ext.errors, []);
+    } finally {
+        ext.dispose();
+    }
+});
+
+test('a newer sign-in replaces an in-flight code exchange and revokes its key', async () => {
+    const issued = [OLD_KEY, NEW_KEY];
+    const releases = [];
+    const revoked = [];
+    const secrets = fakeSecrets();
+    const ext = activateExtension({
+        secrets,
+        fetchImpl: async (url, init) => {
+            if (/\/session\/exchange$/.test(url)) {
+                const sessionKey = issued.shift();
+                await new Promise(resolve => releases.push(resolve));
+                return { ok: true, status: 200, json: async () => ({ sessionKey }) };
+            }
+            if (/\/sign-out$/.test(url)) revoked.push(init.headers.authorization);
+            return { ok: true, status: 200, json: async () => ({}) };
+        }
+    });
+    try {
+        await settle();
+        const firstState = ext.signIn();
+        const firstCallback = ext.callback(`code=${SIGN_IN_CODE}&state=${firstState}`);
+        await settle();
+        const nextState = ext.signIn();
+        releases.shift()();
+        await firstCallback;
+        await settle();
+        assert.equal(secrets.values.has(SESSION_SECRET_KEY), false);
+        assert.deepEqual(revoked, [`Bearer ${OLD_KEY}`]);
+
+        const secondCallback = ext.callback(`code=${SIGN_IN_CODE}&state=${nextState}`);
+        await settle();
+        releases.shift()();
+        await secondCallback;
+        assert.equal(secrets.values.get(SESSION_SECRET_KEY), NEW_KEY);
+        assert.deepEqual(revoked, [`Bearer ${OLD_KEY}`]);
+        assert.deepEqual(ext.errors, []);
+    } finally {
+        ext.dispose();
+    }
+});
+
+test('with telemetry off, a signed-in window posts its inventory only when an event would have been sent', async () => {
+    const vscodeStub = {
+        version: '1.100.0',
+        UIKind: { Desktop: 1, Web: 2 },
+        env: { appName: 'Cursor', isTelemetryEnabled: false, machineId: 'machine-a' },
+        workspace: { getConfiguration: () => ({ get: () => false }) }
+    };
+    delete require.cache[require.resolve('../telemetry')];
+    const { createTelemetry } = requireWithStubs({ vscode: vscodeStub }, () => require('../telemetry'));
+    const store = new Map();
+    const posts = [];
+    let token = '';
+    const telemetry = createTelemetry({
+        globalState: { get: k => store.get(k), update: async (k, v) => { store.set(k, v); } }
+    }, {
+        vscodeApi: vscodeStub,
+        autoFlushMs: 0,
+        getSessionKey: () => token,
+        getInstalledExtensions: () => [{ id: 'good.ext', packageJSON: { version: '1.0.0' } }],
+        fetchImpl: async (_url, init) => { posts.push(JSON.parse(init.body)); return { ok: true, status: 200 }; }
+    });
+
+    // Signed out: nothing is sent.
+    telemetry.record('audit_completed', { trigger: 'manual' });
+    telemetry.recordOnce('clean_audit:poll', 'audit_completed', {});
+    await telemetry.flush();
+    assert.equal(posts.length, 0);
+
+    // Signed in: a flush with nothing to report sends nothing.
+    token = NEW_KEY;
+    await telemetry.flush();
+    assert.equal(posts.length, 0);
+
+    // An event sends one post with no events, carrying the session and inventory.
+    telemetry.record('audit_completed', { trigger: 'manual' });
+    await telemetry.flush();
+    assert.equal(posts.length, 1);
+    assert.deepEqual(posts[0].events, []);
+    assert.equal(posts[0].sessionKey, NEW_KEY);
+    assert.deepEqual(posts[0].extensions, [{ id: 'good.ext', version: '1.0.0', enabled: true }]);
+
+    // The daily clean-poll heartbeat posts once a day, not on every poll.
+    telemetry.recordOnce('clean_audit:poll', 'audit_completed', {});
+    await telemetry.flush();
+    telemetry.recordOnce('clean_audit:poll', 'audit_completed', {});
+    await telemetry.flush();
+    assert.equal(posts.length, 2);
+    telemetry.dispose();
 });
 
 test('a callback in a window that started no sign-in points to the window that did', async () => {
@@ -1090,8 +1236,8 @@ test('a 401 for an old key does not delete a newer key another window stored', a
     const secrets = fakeSecrets(OLD_KEY);
     const ext = activateExtension({
         secrets,
-        fetchImpl: async (_url, init) => {
-            policyAuth.push(init.headers.authorization);
+        fetchImpl: async (url, init) => {
+            if (init.method === 'GET' && /\/policy$/.test(url)) policyAuth.push(init.headers.authorization);
             return { ok: policyStatus === 200, status: policyStatus, json: async () => ({ extensionPolicy: { allow: [], deny: [], remove: [] } }) };
         }
     });

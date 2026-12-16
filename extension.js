@@ -296,6 +296,9 @@ function activate(context) {
         Promise.resolve()
             .then(() => context.secrets.get(SESSION_SECRET_KEY))
             .then(stored => {
+                // Secret storage has no compare-and-delete. A key another window
+                // stores between this read and the delete is lost; that window's
+                // secrets watcher then signs it out too.
                 if (stored === rejected) return context.secrets.delete(SESSION_SECRET_KEY);
                 if (applyStoredSessionKey(stored, epoch)?.next) void monitor.executeCycle('change');
             })
@@ -382,8 +385,7 @@ function activate(context) {
         getStatus: () => ({
             ...getPaneStatus(context, proxyController),
             signedIn: Boolean(sessionKey),
-            // The installed extension list rides on telemetry requests.
-            inventorySync: telemetry.isEnabled()
+            usageTelemetry: telemetry.isEnabled()
         }),
         onSignIn: () => startBrowserSignIn(),
         onSignOut: () => signOutSession(),
@@ -579,7 +581,16 @@ function activate(context) {
                         : 'DevGuard: sign-in callback could not be verified. Please try signing in again.');
                     return;
                 }
+                // pkgscan already issued `key`. An abandoned attempt revokes it
+                // so it does not stay valid on the server.
+                const revokeAbandoned = key => { void telemetry.signOut(key).catch(() => {}); };
                 const next = await telemetry.exchangeSignInCode(parsed.code, state);
+                // Sign-out, or a newer Sign in click, replaced this attempt while the
+                // code was being exchanged. Drop the result so it cannot sign the user back in.
+                if (pendingAuthState !== state) {
+                    if (next) revokeAbandoned(next);
+                    return;
+                }
                 if (!next) {
                     void vscode.window.showErrorMessage?.('DevGuard: pkgscan.dev did not accept the sign-in. It may have expired. Please sign in again.');
                     return;
@@ -594,6 +605,15 @@ function activate(context) {
                         saved = true;
                     }
                 } catch (_error) { /* keep the session that is already stored */ }
+                if (pendingAuthState !== state) {
+                    try {
+                        if (saved && await context.secrets.get?.(SESSION_SECRET_KEY) === next) {
+                            await context.secrets.delete?.(SESSION_SECRET_KEY);
+                        }
+                    } catch (_error) { /* the newer session owns the secret */ }
+                    revokeAbandoned(next);
+                    return;
+                }
                 if (!saved) {
                     void vscode.window.showErrorMessage?.(
                         previous

@@ -11,9 +11,13 @@
  *   Signed out, nothing identifies the machine. Once the user signs in to a
  *   pkgscan.dev workspace, each flush also carries the session key, a hash of
  *   the editor's machine id, and the installed extension list, so the
- *   workspace can apply its allow/deny list. The last policy for that session key
- *   is cached under a hash of the session key so a failed refresh can reuse it.
- *   Signing out drops the cache; the key itself is never stored.
+ *   workspace can apply its allow/deny list. That payload is sent even when
+ *   usage telemetry is off, until the user signs out: the allow/deny list
+ *   cannot be applied without it. With telemetry off, a signed-in window posts
+ *   it, with no events, only when an event would have been sent. The last
+ *   policy for that session key is cached under a hash of the session key so a
+ *   failed refresh can reuse it. Signing out drops the cache; the key itself is
+ *   never stored.
  *
  * Deduplication model:
  *   - `recordState(stateKey, name, props)`: Persists a hash of `props` in
@@ -165,6 +169,8 @@ function createTelemetry(context, options = {}) {
     let autoFlushTimer = null;
     let activeController = null;
     let disposed = false;
+    // Set when telemetry is off but a signed-in workspace still needs the next post.
+    let workspaceSyncDue = false;
     // Loaded lazily. null after sign-out so a slow globalState delete cannot restore it.
     let policyCacheLoaded = false;
     let policyCache = null;
@@ -189,9 +195,22 @@ function createTelemetry(context, options = {}) {
         if (typeof autoFlushTimer.unref === 'function') autoFlushTimer.unref();
     }
 
+    /**
+     * Queues a usage event. With telemetry off the event is dropped, but a
+     * signed-in window still schedules its inventory post. Returns true when
+     * a post was scheduled either way.
+     */
     function record(name, props) {
-        if (!isEnabled() || queue.length >= MAX_QUEUE) return false;
+        if (!isEnabled()) return requestWorkspaceSync();
+        if (queue.length >= MAX_QUEUE) return false;
         queue.push({ name, props: sanitizeProps(props), ts: nowFn() });
+        scheduleAutoFlush();
+        return true;
+    }
+
+    function requestWorkspaceSync() {
+        if (disposed || !hasSessionKey()) return false;
+        workspaceSyncDue = true;
         scheduleAutoFlush();
         return true;
     }
@@ -210,7 +229,7 @@ function createTelemetry(context, options = {}) {
 
     /** Records an event at most once per `ttlMs` window for `dedupKey`. */
     function recordOnce(dedupKey, name, props, ttlMs = DEFAULT_ONCE_TTL_MS) {
-        if (!isEnabled() || !dedupKey) return false;
+        if (!dedupKey || !(isEnabled() || hasSessionKey())) return false;
         const now = nowFn();
         const cooldowns = readStateMap(context, COOLDOWNS_KEY);
         const lastAt = Number(cooldowns[dedupKey]) || 0;
@@ -261,7 +280,8 @@ function createTelemetry(context, options = {}) {
                         console.warn('Could not read installed extensions:', error);
                     }
                 }
-                payload.extensions = installedExtensionPayload(installed);
+                payload.extensions = installedExtensionPayload(installed)
+                    .sort((a, b) => a.id.localeCompare(b.id));
                 if (JSON.stringify(payload).length > MAX_INVENTORY_JSON) {
                     const rows = payload.extensions;
                     payload.extensions = [];
@@ -294,24 +314,23 @@ function createTelemetry(context, options = {}) {
     }
 
     function flush() {
-        if (!isEnabled()) {
-            queue.length = 0;
-            if (autoFlushTimer) { clearTimeout(autoFlushTimer); autoFlushTimer = null; }
-            return Promise.resolve();
-        }
+        if (disposed) return Promise.resolve();
+        if (!isEnabled()) queue.length = 0;
         // A flush already in flight drains events queued while it waits.
         // Clearing the timer here would strand that batch until the next poll.
         if (flushPromise) return flushPromise;
         if (autoFlushTimer) { clearTimeout(autoFlushTimer); autoFlushTimer = null; }
+        if (queue.length === 0 && !workspaceSyncDue) return Promise.resolve();
 
         flushPromise = (async () => {
-            while (queue.length > 0 && isEnabled()) {
-                const events = queue.splice(0, MAX_QUEUE);
-                await postBatch(events);
-            }
+            do {
+                workspaceSyncDue = false;
+                const events = isEnabled() ? queue.splice(0, MAX_QUEUE) : [];
+                if (events.length > 0 || hasSessionKey()) await postBatch(events);
+            } while (!disposed && queue.length > 0 && isEnabled());
         })().finally(() => {
             flushPromise = null;
-            if (!disposed && queue.length > 0 && isEnabled()) scheduleAutoFlush();
+            if (!disposed && (workspaceSyncDue || (queue.length > 0 && isEnabled()))) scheduleAutoFlush();
         });
         return flushPromise;
     }
@@ -326,6 +345,7 @@ function createTelemetry(context, options = {}) {
     function dispose() {
         disposed = true;
         queue.length = 0;
+        workspaceSyncDue = false;
         if (autoFlushTimer) { clearTimeout(autoFlushTimer); autoFlushTimer = null; }
         if (activeController) {
             try { activeController.abort(); } catch (_e) { /* ignore */ }
@@ -432,12 +452,15 @@ function createTelemetry(context, options = {}) {
     /**
      * Asks pkgscan to forget this session key. Returns false when the server
      * cannot be reached; the caller still clears the key on this editor,
-     * so the cached policy is dropped either way.
+     * so the key's cached policy is dropped either way. A cache that belongs
+     * to another key is kept: revoking an abandoned sign-in must not drop the
+     * current session's policy.
      */
     async function signOut(token) {
-        clearPolicyCache();
         const key = String(token || readSessionKey() || '').trim();
         if (!SESSION_KEY.test(key)) return false;
+        const cache = currentPolicyCache();
+        if (cache && cache.tokenHash === hashSessionKey(key)) clearPolicyCache();
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
         if (typeof timer.unref === 'function') timer.unref();
