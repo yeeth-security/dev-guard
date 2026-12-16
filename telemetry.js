@@ -9,12 +9,15 @@
  *   duplicate state events to the server.
  *
  *   Signed out, nothing identifies the machine. Once the user signs in to a
- *   pkgscan.dev workspace, each flush also carries the session key, a hash of
- *   the editor's machine id, and the installed extension list, so the
- *   workspace can apply its allow/deny list. That payload is sent even when
+ *   pkgscan.dev workspace, each flush also carries the session key and a hash
+ *   of the editor's machine id, plus the installed extension list whenever it
+ *   differs from the last one pkgscan accepted, so the workspace can apply its
+ *   allow/deny list. That payload is sent even when
  *   usage telemetry is off, until the user signs out: the allow/deny list
  *   cannot be applied without it. With telemetry off, a signed-in window posts
- *   it, with no events, only when an event would have been sent. The last
+ *   it, with no events, only when an event would have been sent. That post
+ *   still names the random install id, DevGuard, editor, and OS versions,
+ *   which pkgscan requires and shows on the workspace seat. The last
  *   policy for that session key is cached under a hash of the session key so a
  *   failed refresh can reuse it. Signing out drops the cache; the key itself is
  *   never stored.
@@ -167,10 +170,12 @@ function createTelemetry(context, options = {}) {
     let flushPromise = null;
     let noticePromise = null;
     let autoFlushTimer = null;
-    let activeController = null;
+    const activeControllers = new Set();
     let disposed = false;
     // Set when telemetry is off but a signed-in workspace still needs the next post.
     let workspaceSyncDue = false;
+    // Digest of the session key and inventory pkgscan last accepted from this window.
+    let acceptedInventory = null;
     // Loaded lazily. null after sign-out so a slow globalState delete cannot restore it.
     let policyCacheLoaded = false;
     let policyCache = null;
@@ -247,6 +252,17 @@ function createTelemetry(context, options = {}) {
         return true;
     }
 
+    /** Installed extensions sorted by id, or null when the list could not be read, which is not the same as none. */
+    function readInventory() {
+        if (typeof options.getInstalledExtensions !== 'function') return null;
+        try {
+            return installedExtensionPayload(options.getInstalledExtensions()).sort((a, b) => a.id.localeCompare(b.id));
+        } catch (error) {
+            console.warn('Could not read installed extensions:', error);
+            return null;
+        }
+    }
+
     async function postBatch(events) {
         const sessionKey = readSessionKey();
         const payload = {
@@ -265,25 +281,15 @@ function createTelemetry(context, options = {}) {
             payload.sessionKey = sessionKey;
             if (fingerprint) payload.fingerprint = fingerprint;
         }
-        const controller = new AbortController();
-        activeController = controller;
-        const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
-        if (typeof timer.unref === 'function') timer.unref();
+            let sentInventory = null;
         try {
-            // Inventory is best-effort: a throw must not drop this batch or reject flush.
-            if (sessionKey) {
-                let installed = [];
-                if (typeof options.getInstalledExtensions === 'function') {
-                    try {
-                        installed = options.getInstalledExtensions();
-                    } catch (error) {
-                        console.warn('Could not read installed extensions:', error);
-                    }
-                }
-                payload.extensions = installedExtensionPayload(installed)
-                    .sort((a, b) => a.id.localeCompare(b.id));
+            const rows = sessionKey ? readInventory() : null;
+            const digest = rows && crypto.createHash('sha256').update(`${sessionKey}\n${JSON.stringify(rows)}`).digest('hex');
+            // pkgscan keeps the last list it accepted when `extensions` is omitted.
+            if (digest && digest !== acceptedInventory) {
+                sentInventory = digest;
+                payload.extensions = rows;
                 if (JSON.stringify(payload).length > MAX_INVENTORY_JSON) {
-                    const rows = payload.extensions;
                     payload.extensions = [];
                     payload.inventoryTruncated = true;
                     let length = JSON.stringify(payload).length;
@@ -296,20 +302,34 @@ function createTelemetry(context, options = {}) {
                     payload.extensions = rows.slice(0, kept);
                 }
             }
-            const response = await fetchImpl(endpoint, {
+            const response = await request(endpoint, {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
-                body: JSON.stringify(payload),
-                signal: controller.signal
+                body: JSON.stringify(payload)
             });
             if (!response.ok) console.warn(`Telemetry request failed: ${response.status}`);
+            else if (sentInventory) acceptedInventory = sentInventory;
         } catch (error) {
             if (!disposed) {
                 console.warn('Telemetry request failed:', error && error.name ? error.name : error);
             }
+        }
+    }
+
+    /**
+     * One pkgscan request. `read` runs inside the timeout, so a stalled body
+     * is aborted too. Dispose aborts every request still in flight.
+     */
+    async function request(url, init, read = response => response) {
+        const controller = new AbortController();
+        activeControllers.add(controller);
+        const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
+        if (typeof timer.unref === 'function') timer.unref();
+        try {
+            return await read(await fetchImpl(url, { ...init, signal: controller.signal }));
         } finally {
             clearTimeout(timer);
-            if (activeController === controller) activeController = null;
+            activeControllers.delete(controller);
         }
     }
 
@@ -347,10 +367,8 @@ function createTelemetry(context, options = {}) {
         queue.length = 0;
         workspaceSyncDue = false;
         if (autoFlushTimer) { clearTimeout(autoFlushTimer); autoFlushTimer = null; }
-        if (activeController) {
-            try { activeController.abort(); } catch (_e) { /* ignore */ }
-            activeController = null;
-        }
+        for (const controller of activeControllers) controller.abort();
+        activeControllers.clear();
     }
 
     function readSessionKey() {
@@ -416,27 +434,23 @@ function createTelemetry(context, options = {}) {
     async function pullExtensionPolicy() {
         const token = readSessionKey();
         if (!token || disposed) return { status: 'signed_out', policy: null };
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
-        if (typeof timer.unref === 'function') timer.unref();
         try {
             const headers = { authorization: `Bearer ${token}` };
             if (fingerprint) headers['x-devguard-fingerprint'] = fingerprint;
-            const response = await fetchImpl(policyEndpoint(endpoint), {
-                method: 'GET',
-                headers,
-                signal: controller.signal
-            });
+            const reply = await request(policyEndpoint(endpoint), { method: 'GET', headers }, async response => ({
+                status: response.status,
+                ok: response.ok,
+                body: response.ok ? await response.json() : null
+            }));
             // The session key can change while this request is in flight. A 401 for the
             // old key must not sign out the key the user just stored.
             if (readSessionKey() !== token) return { status: 'signed_out', policy: null };
-            if (response.status === 401 || response.status === 403) {
+            if (reply.status === 401 || reply.status === 403) {
                 clearPolicyCache();
                 return { status: 'unauthorized', policy: null, sessionKey: token };
             }
-            if (!response.ok) return { status: 'unavailable', policy: cachedPolicyFor(token) };
-            const policy = parseExtensionPolicy(await response.json());
-            if (readSessionKey() !== token) return { status: 'signed_out', policy: null };
+            if (!reply.ok) return { status: 'unavailable', policy: cachedPolicyFor(token) };
+            const policy = parseExtensionPolicy(reply.body);
             rememberPolicy(token, policy);
             return { status: 'ok', policy };
         } catch (_error) {
@@ -444,8 +458,6 @@ function createTelemetry(context, options = {}) {
             // workspace's cache must not be applied to the new session.
             if (readSessionKey() !== token) return { status: 'signed_out', policy: null };
             return { status: 'unavailable', policy: cachedPolicyFor(token) };
-        } finally {
-            clearTimeout(timer);
         }
     }
 
@@ -461,20 +473,14 @@ function createTelemetry(context, options = {}) {
         if (!SESSION_KEY.test(key)) return false;
         const cache = currentPolicyCache();
         if (cache && cache.tokenHash === hashSessionKey(key)) clearPolicyCache();
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
-        if (typeof timer.unref === 'function') timer.unref();
         try {
-            const response = await fetchImpl(signOutEndpoint(endpoint), {
+            const response = await request(signOutEndpoint(endpoint), {
                 method: 'POST',
-                headers: { authorization: `Bearer ${key}` },
-                signal: controller.signal
+                headers: { authorization: `Bearer ${key}` }
             });
             return response.ok;
         } catch (_error) {
             return false;
-        } finally {
-            clearTimeout(timer);
         }
     }
 
@@ -484,24 +490,16 @@ function createTelemetry(context, options = {}) {
      * Returns the key, or null when pkgscan refused the code or was unreachable.
      */
     async function exchangeSignInCode(code, state) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
-        if (typeof timer.unref === 'function') timer.unref();
         try {
-            const response = await fetchImpl(sessionExchangeEndpoint(endpoint), {
+            const body = await request(sessionExchangeEndpoint(endpoint), {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ code, state }),
-                signal: controller.signal
-            });
-            if (!response.ok) return null;
-            const body = await response.json();
+                body: JSON.stringify({ code, state })
+            }, response => (response.ok ? response.json() : null));
             const sessionKey = body && typeof body.sessionKey === 'string' ? body.sessionKey : '';
             return SESSION_KEY.test(sessionKey) ? sessionKey : null;
         } catch (_error) {
             return null;
-        } finally {
-            clearTimeout(timer);
         }
     }
 

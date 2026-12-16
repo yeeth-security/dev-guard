@@ -12,6 +12,7 @@ const {
     policyRemovals,
     installedExtensionPayload
 } = require('../orgPolicy');
+const { createSession, PENDING_SIGN_IN_KEY, PENDING_SIGN_IN_TTL_MS } = require('../session');
 const { renderParts } = require('../ui/paneHtml');
 
 // Mirrors the request body cap in telemetry.js.
@@ -151,7 +152,7 @@ test('setup section renders Sign in when signed out and Sign out when signed in'
     assert.ok(signedIn.includes('Signed in to pkgscan.dev'));
     assert.ok(signedIn.includes('Sharing installed extensions'));
     const telemetryOff = renderParts({ status: { signedIn: true, usageTelemetry: false }, runs: [] }).setup;
-    assert.ok(telemetryOff.includes('Installed extensions and a hashed machine ID are still shared'));
+    assert.ok(telemetryOff.includes('Installed extensions, a hashed machine ID, and editor and OS versions are still shared'));
     assert.ok(!signedIn.includes('id="signIn"'));
 });
 
@@ -272,6 +273,7 @@ test('telemetry flush omits the session key and extensions when the key is empty
     let holdPost = false;
     let releasePost = () => {};
     let postGate = Promise.resolve();
+    let postOk = true;
     const sha = 'b'.repeat(64);
     let inventoryThrows = false;
     let bigInventory = null;
@@ -316,7 +318,7 @@ test('telemetry flush omits the session key and extensions when the key is empty
                     })
                 };
             }
-            return { ok: true, status: 200 };
+            return { ok: postOk, status: postOk ? 200 : 503 };
         }
     });
 
@@ -416,7 +418,7 @@ test('telemetry flush omits the session key and extensions when the key is empty
     policyMode = 'down';
     assert.deepEqual(await telemetry.pullExtensionPolicy(), { status: 'unavailable', policy: null });
 
-    // Inventory failure still sends the batch, with an empty extension list.
+    // Inventory failure still sends the batch, without a list, so pkgscan keeps the stored one.
     inventoryThrows = true;
     policyMode = 'ok';
     telemetry.record('audit_completed', { trigger: 'manual' });
@@ -424,7 +426,7 @@ test('telemetry flush omits the session key and extensions when the key is empty
     const last = requests[requests.length - 1];
     assert.equal(last.method, 'POST');
     assert.equal(last.body.sessionKey, sessionKey);
-    assert.deepEqual(last.body.extensions, []);
+    assert.equal('extensions' in last.body, false);
 
     // An inventory over the body cap keeps the longest prefix that fits and flags the cut.
     inventoryThrows = false;
@@ -465,7 +467,32 @@ test('telemetry flush omits the session key and extensions when the key is empty
     assert.equal(posts.length, 2);
     assert.equal(posts[0].body.events[0].name, 'audit_completed');
     assert.equal(posts[1].body.events[0].name, 'poll_completed');
+    // The list changed since the truncated one, so it is sent once; the next post leaves it out.
+    assert.deepEqual(posts[0].body.extensions.map(row => row.id), ['good.ext']);
+    assert.equal('extensions' in posts[1].body, false);
     holdPost = false;
+
+    // A list pkgscan did not accept is sent again, and so is one for a new session key.
+    const lastPost = () => requests.filter(r => r.method === 'POST').pop().body;
+    bigInventory = [{ id: 'other.ext', packageJSON: { version: '2.0.0' } }];
+    postOk = false;
+    telemetry.record('audit_completed', { trigger: 'manual' });
+    await telemetry.flush();
+    assert.deepEqual(lastPost().extensions, [{ id: 'other.ext', version: '2.0.0', enabled: true }]);
+    postOk = true;
+    telemetry.record('audit_completed', { trigger: 'manual' });
+    await telemetry.flush();
+    assert.deepEqual(lastPost().extensions, [{ id: 'other.ext', version: '2.0.0', enabled: true }]);
+    telemetry.record('audit_completed', { trigger: 'manual' });
+    await telemetry.flush();
+    assert.equal('extensions' in lastPost(), false);
+    currentToken = otherSessionKey;
+    telemetry.record('audit_completed', { trigger: 'manual' });
+    await telemetry.flush();
+    assert.equal(lastPost().sessionKey, otherSessionKey);
+    assert.deepEqual(lastPost().extensions, [{ id: 'other.ext', version: '2.0.0', enabled: true }]);
+    currentToken = sessionKey;
+    bigInventory = null;
 
     // A network error after the key changed must not apply the previous workspace's cache.
     policyMode = 'ok';
@@ -719,6 +746,18 @@ test('audit cycle uninstalls workspace-denied extension and skips an advisory th
             [{ type: 'policy_failed', id: 'Stuck.Ext', version: '5.0.0', detail: 'workspace deny list' }]
         );
         assert.equal(warnings.filter(w => /could not uninstall/.test(w)).length, 1);
+
+        // Once it uninstalls, a later failure (for example after a reinstall) is reported again.
+        let stuck = false;
+        h.vscode.commands.executeCommand = async (cmd, arg) => {
+            await executeCommand(cmd, arg);
+            if (arg === 'Stuck.Ext' && stuck) throw new Error('another extension depends on it');
+        };
+        await h.scan('poll', signedInChange);
+        stuck = true;
+        await h.scan('poll', signedInChange);
+        assert.equal(auditEvents.filter(e => e.type === 'policy_failed').length, 2);
+        assert.equal(warnings.filter(w => /could not uninstall/.test(w)).length, 2);
     } finally {
         h.dispose();
     }
@@ -813,14 +852,20 @@ function requireWithStubs(stubs, load) {
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
+/** Secret storage shared by every window that is given the same object. */
 function fakeSecrets(initial, get) {
     const values = new Map(initial ? [[SESSION_SECRET_KEY, initial]] : []);
+    const listeners = new Set();
+    const changed = key => { for (const listener of listeners) listener({ key }); };
     return {
         values,
         get: get || (async key => values.get(key)),
-        store: async (key, value) => { values.set(key, value); },
-        delete: async key => { values.delete(key); },
-        onDidChange: () => ({ dispose() {} })
+        store: async (key, value) => { values.set(key, value); changed(key); },
+        delete: async key => { values.delete(key); changed(key); },
+        onDidChange: listener => {
+            listeners.add(listener);
+            return { dispose: () => listeners.delete(listener) };
+        }
     };
 }
 
@@ -930,8 +975,9 @@ function activateExtension({ secrets, fetchImpl }) {
     return {
         errors,
         monitor,
-        signIn: () => {
+        signIn: async () => {
             commands.get('devGuard.signIn')();
+            await settle();
             return new URL(opened[opened.length - 1]).searchParams.get('state');
         },
         signOut: () => commands.get('devGuard.signOut')(),
@@ -996,7 +1042,7 @@ test('a sign-in callback trades its one-time code for the session key and stores
     });
     try {
         await settle();
-        const state = ext.signIn();
+        const state = await ext.signIn();
         await ext.callback(`code=${SIGN_IN_CODE}&state=${state}`);
         assert.equal(requests.length, 2);
         assert.match(requests[0].url, /\/session\/exchange$/);
@@ -1009,7 +1055,8 @@ test('a sign-in callback trades its one-time code for the session key and stores
         assert.ok(Array.isArray(sync.extensions));
         assert.equal(secrets.values.get(SESSION_SECRET_KEY), NEW_KEY);
         assert.deepEqual(ext.errors, []);
-        assert.ok(ext.monitor.cycles.includes('manual'));
+        // One scan applies the new workspace's policy.
+        assert.deepEqual(ext.monitor.cycles, ['change']);
     } finally {
         ext.dispose();
     }
@@ -1021,7 +1068,7 @@ test('a callback that carries a session key instead of a code is refused', async
     const ext = activateExtension({ secrets, fetchImpl: async url => { requests.push(url); throw new Error('unexpected'); } });
     try {
         await settle();
-        const state = ext.signIn();
+        const state = await ext.signIn();
         await ext.callback(`key=${NEW_KEY}&state=${state}`);
         assert.deepEqual(requests, []);
         assert.equal(secrets.values.has(SESSION_SECRET_KEY), false);
@@ -1047,7 +1094,7 @@ test('a refused code exchange keeps the previous session and asks the user to si
     });
     try {
         await settle();
-        const state = ext.signIn();
+        const state = await ext.signIn();
         await ext.callback(`code=${SIGN_IN_CODE}&state=${state}`);
         assert.equal(ext.errors.length, 1);
         assert.match(ext.errors[0], /sign in again/);
@@ -1076,7 +1123,7 @@ test('a sign-out during code exchange does not store the new key and revokes it'
     });
     try {
         await settle();
-        const state = ext.signIn();
+        const state = await ext.signIn();
         const pending = ext.callback(`code=${SIGN_IN_CODE}&state=${state}`);
         await settle();
         await ext.signOut();
@@ -1110,10 +1157,10 @@ test('a newer sign-in replaces an in-flight code exchange and revokes its key', 
     });
     try {
         await settle();
-        const firstState = ext.signIn();
+        const firstState = await ext.signIn();
         const firstCallback = ext.callback(`code=${SIGN_IN_CODE}&state=${firstState}`);
         await settle();
-        const nextState = ext.signIn();
+        const nextState = await ext.signIn();
         releases.shift()();
         await firstCallback;
         await settle();
@@ -1182,18 +1229,123 @@ test('with telemetry off, a signed-in window posts its inventory only when an ev
     telemetry.dispose();
 });
 
-test('a callback in a window that started no sign-in points to the window that did', async () => {
+test('a callback with no sign-in pending in any window is refused without contacting pkgscan', async () => {
     const requests = [];
     const ext = activateExtension({ secrets: fakeSecrets(), fetchImpl: async url => { requests.push(url); throw new Error('unexpected'); } });
     try {
         await settle();
-        await ext.callback(`code=${SIGN_IN_CODE}&state=from-another-window`);
+        await ext.callback(`code=${SIGN_IN_CODE}&state=${'a'.repeat(32)}`);
         assert.deepEqual(requests, []);
         assert.equal(ext.errors.length, 1);
-        assert.match(ext.errors[0], /window where you clicked Sign in/);
+        assert.match(ext.errors[0], /no pkgscan\.dev sign-in is in progress/);
     } finally {
         ext.dispose();
     }
+});
+
+test('a sign-in started in one window finishes in another, and every window picks up the key', async () => {
+    const secrets = fakeSecrets();
+    const okFetch = async url => ({
+        ok: true,
+        status: 200,
+        json: async () => (/\/session\/exchange$/.test(url) ? { sessionKey: NEW_KEY } : { extensionPolicy: null })
+    });
+    const started = activateExtension({ secrets, fetchImpl: okFetch });
+    const other = activateExtension({ secrets, fetchImpl: okFetch });
+    try {
+        await settle();
+        const state = await started.signIn();
+        await other.callback(`code=${SIGN_IN_CODE}&state=${state}`);
+        await settle();
+        assert.deepEqual(other.errors, []);
+        assert.equal(secrets.values.get(SESSION_SECRET_KEY), NEW_KEY);
+        // The pending sign-in is single use.
+        assert.equal(secrets.values.has(PENDING_SIGN_IN_KEY), false);
+        assert.deepEqual(started.monitor.cycles, ['change']);
+        assert.deepEqual(other.monitor.cycles, ['change']);
+
+        await started.callback(`code=${SIGN_IN_CODE}&state=${state}`);
+        assert.match(started.errors[0], /no pkgscan\.dev sign-in is in progress/);
+    } finally {
+        started.dispose();
+        other.dispose();
+    }
+});
+
+test('sign-out deletes the stored key before pkgscan answers the revoke', async () => {
+    let releaseRevoke = () => {};
+    const revoked = [];
+    const secrets = fakeSecrets(OLD_KEY);
+    const ext = activateExtension({
+        secrets,
+        fetchImpl: async (url, init) => {
+            if (/\/sign-out$/.test(url)) {
+                revoked.push(init.headers.authorization);
+                await new Promise(resolve => { releaseRevoke = resolve; });
+            }
+            return { ok: true, status: 200, json: async () => ({}) };
+        }
+    });
+    try {
+        await settle();
+        const signingOut = ext.signOut();
+        await settle();
+        assert.deepEqual(revoked, [`Bearer ${OLD_KEY}`]);
+        assert.equal(secrets.values.has(SESSION_SECRET_KEY), false);
+        releaseRevoke();
+        await signingOut;
+    } finally {
+        ext.dispose();
+    }
+});
+
+function sessionHarness({ now = () => 0, store } = {}) {
+    const secrets = fakeSecrets();
+    if (store) secrets.store = store(secrets.store);
+    const changes = [];
+    const revoked = [];
+    const session = createSession({
+        secrets,
+        exchangeCode: async () => NEW_KEY,
+        revoke: async key => { revoked.push(key); return true; },
+        onDidChange: change => changes.push(change),
+        now
+    });
+    session.watch();
+    return { secrets, session, changes, revoked };
+}
+
+test('a pending sign-in expires', async () => {
+    let clock = 0;
+    const { session, secrets } = sessionHarness({ now: () => clock });
+    const state = await session.beginSignIn();
+    clock = PENDING_SIGN_IN_TTL_MS + 1;
+    const result = await session.completeSignIn(`code=${SIGN_IN_CODE}&state=${state}`);
+    assert.deepEqual(result, { status: 'invalid', reason: 'not_pending' });
+    assert.equal(secrets.values.has(SESSION_SECRET_KEY), false);
+});
+
+test('a sign-out clicked while the new key is being stored leaves no window signed in to it', async () => {
+    let releaseStore = () => {};
+    const { session, secrets, changes, revoked } = sessionHarness({
+        store: realStore => async (key, value) => {
+            if (key === SESSION_SECRET_KEY) await new Promise(resolve => { releaseStore = resolve; });
+            return realStore(key, value);
+        }
+    });
+    const state = await session.beginSignIn();
+    const completing = session.completeSignIn(`code=${SIGN_IN_CODE}&state=${state}`);
+    await settle();
+    const signingOut = session.signOut();
+    releaseStore();
+    assert.equal((await completing).status, 'abandoned');
+    assert.equal(await signingOut, true);
+    await settle();
+    assert.equal(session.current(), '');
+    assert.equal(secrets.values.has(SESSION_SECRET_KEY), false);
+    // This window never switched to the abandoned key, so it never scanned with it.
+    assert.deepEqual(changes, []);
+    assert.deepEqual(revoked, [NEW_KEY]);
 });
 
 test('scanning starts once: when the stored key loads, or after a timeout if secret storage hangs', async t => {

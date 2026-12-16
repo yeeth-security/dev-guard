@@ -82,7 +82,7 @@
                 "devGuard.telemetry.enabled": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Send pseudonymous usage statistics to pkgscan.dev. When a malicious extension is found, its ID and installed version are included. No file paths are collected. Respects VS Code's global telemetry setting. Signing in to a pkgscan.dev workspace also sends your installed extension list and a hashed machine ID, and keeps sending them until you sign out, because workspace allow and deny lists need them. Turning this setting off does not stop that."
+                    "description": "Send pseudonymous usage statistics to pkgscan.dev. When a malicious extension is found, its ID and installed version are included. No file paths are collected. Respects VS Code's global telemetry setting. Signing in to a pkgscan.dev workspace also sends your installed extension list, a hashed machine ID, and your editor and OS versions, and keeps sending them until you sign out, because workspace allow and deny lists need them. Turning this setting off does not stop that."
                 },
                 "devGuard.removalMode": {
                     "type": "string",

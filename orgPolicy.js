@@ -13,6 +13,7 @@ const EXTENSION_VERSION = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/;
 const SESSION_KEY = /^dg_session_[a-f0-9]{64}$/;
 const SIGN_IN_CODE = /^dg_code_[a-f0-9]{64}$/;
 const SESSION_SECRET_KEY = 'devGuard.sessionKey';
+const POLICY_REGISTRIES = new Set(['vscode-marketplace', 'openvsx', 'cursor-marketplace']);
 
 function telemetryRoute(telemetryEndpoint, route) {
     return `${String(telemetryEndpoint || DEFAULT_ENDPOINT).replace(/\/+$/, '')}/${route}`;
@@ -50,10 +51,10 @@ function buildSignInUrl(telemetryEndpoint, redirectUri, state) {
  * Extracts and validates the one-time sign-in code from a
  * `<scheme>://yeeth.dev-guard/auth?code=...&state=...` URI callback. The
  * caller trades the code for a session key, so the key never appears in a URL.
- * With no sign-in pending in this window every callback is refused as
- * `not_pending`, so a link on a web page cannot sign the user into someone
- * else's workspace. Otherwise `state` must equal the value this window
- * generated, or the result is `state_mismatch`.
+ * With no sign-in pending every callback is refused as `not_pending`, so a
+ * link on a web page cannot sign the user into someone else's workspace.
+ * Otherwise `state` must equal the pending sign-in's state, or the result is
+ * `state_mismatch`.
  * Reads only `code`. The value is trimmed and accepted only when it matches
  * SIGN_IN_CODE (`dg_code_` plus 64 lowercase hex characters). A missing code
  * is `missing_code`; a present code that fails the pattern is `invalid_code`.
@@ -100,18 +101,12 @@ function installedExtensionPayload(extensions) {
             row.source = source;
         }
         const registry = typeof ext.registry === 'string' ? ext.registry.trim().toLowerCase() : '';
-        if (
-            row.source === 'gallery'
-            && (registry === 'vscode-marketplace' || registry === 'openvsx' || registry === 'cursor-marketplace')
-        ) {
-            row.registry = registry;
-        }
+        if (row.source === 'gallery' && POLICY_REGISTRIES.has(registry)) row.registry = registry;
         out.push(row);
     }
     return out;
 }
 
-const POLICY_REGISTRIES = new Set(['vscode-marketplace', 'openvsx', 'cursor-marketplace']);
 const ADVISORY_ID_MAX_LENGTH = 128;
 const MAX_ADVISORY_OVERRIDES = 256;
 

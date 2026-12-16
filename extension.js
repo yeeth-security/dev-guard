@@ -17,18 +17,11 @@
  */
 
 const vscode = require('vscode');
-const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
 const { createTelemetry, bucketCount, bucketDuration } = require('./telemetry');
-const {
-    SESSION_KEY,
-    SESSION_SECRET_KEY,
-    buildSignInUrl,
-    parseAuthCallbackQuery,
-    policyRemovals,
-    workspaceOverridesAdvisory
-} = require('./orgPolicy');
+const { buildSignInUrl, policyRemovals, workspaceOverridesAdvisory } = require('./orgPolicy');
+const { createSession } = require('./session');
 const {
     loadSyncState,
     saveSyncState,
@@ -189,32 +182,20 @@ function getRemovalMode() {
 function activate(context) {
     console.log('Extension Security Auditor is now active!');
 
-    let sessionKey = '';
-    let pendingAuthState = '';
-    // Sign-in, sign-out, and secret edits bump this so a late secrets.get
-    // cannot write an older key over a newer one.
-    let sessionEpoch = 0;
-    let secretsWatcher = null;
-    const applyStoredSessionKey = (stored, epoch) => {
-        if (epoch !== sessionEpoch) return null;
-        const previous = sessionKey;
-        const trimmed = typeof stored === 'string' ? stored.trim() : '';
-        const next = SESSION_KEY.test(trimmed) ? trimmed : '';
-        sessionKey = next;
-        pane?.refresh();
-        return { previous, next };
-    };
-    let secretsReady = null;
-    if (context.secrets && typeof context.secrets.get === 'function') {
-        const epoch = sessionEpoch;
-        secretsReady = Promise.resolve()
-            .then(() => context.secrets.get(SESSION_SECRET_KEY))
-            .then(stored => applyStoredSessionKey(stored, epoch))
-            .catch(() => null);
-    }
+    let monitorStarted = false;
+    const session = createSession({
+        secrets: context.secrets,
+        exchangeCode: (code, state) => telemetry.exchangeSignInCode(code, state),
+        revoke: key => telemetry.signOut(key),
+        onDidChange: ({ next }) => {
+            pane?.refresh();
+            // A new key brings a new workspace policy. Before the first scan, that scan applies it.
+            if (next && monitorStarted) void monitor.executeCycle('change');
+        }
+    });
 
     const telemetry = createTelemetry(context, {
-        getSessionKey: () => sessionKey,
+        getSessionKey: session.current,
         getInstalledExtensions: () => {
             const all = vscode.extensions.all || [];
             const provenance = loadExtensionProvenance(all);
@@ -280,76 +261,32 @@ function activate(context) {
         }
     });
 
-    // pkgscan already rejected the key. Clear it here; do not call telemetry.signOut.
-    // Secret storage is shared by every window, so another window may have
-    // stored a newer key since this one loaded `rejected`. Keep that key.
-    const clearRejectedSession = rejected => {
-        if (!rejected || rejected !== sessionKey) return;
-        sessionEpoch++;
-        const epoch = sessionEpoch;
-        sessionKey = '';
-        // Leave pendingAuthState. A 401 for the old key must not cancel a sign-in
-        // the user already started in the browser.
-        pane?.refresh();
-        vscode.window.setStatusBarMessage?.('DevGuard: pkgscan.dev rejected the session. Signed out.', 4000);
-        if (typeof context.secrets?.get !== 'function') return;
-        Promise.resolve()
-            .then(() => context.secrets.get(SESSION_SECRET_KEY))
-            .then(stored => {
-                // Secret storage has no compare-and-delete. A key another window
-                // stores between this read and the delete is lost; that window's
-                // secrets watcher then signs it out too.
-                if (stored === rejected) return context.secrets.delete(SESSION_SECRET_KEY);
-                if (applyStoredSessionKey(stored, epoch)?.next) void monitor.executeCycle('change');
-            })
-            .catch(() => {});
-    };
-
     // Background monitor: jittered startup check + 5-minute poll loop + focus/change listeners.
     const monitor = createAdvisoryMonitor({
         vscodeApi: vscode,
         runAudit: trigger => checkAndReportMaliciousExtensions(context, telemetry, outputChannel, trigger, history, audit, {
             onRefresh: () => pane?.refresh(),
             onOpenPane: () => pane?.show(),
-            onSessionRejected: clearRejectedSession
+            onSessionRejected: rejectedKey => {
+                if (session.rejected(rejectedKey)) {
+                    vscode.window.setStatusBarMessage('DevGuard: pkgscan.dev rejected the session. Signed out.', 4000);
+                }
+            }
         })
     });
     activeMonitor = monitor;
-    if (context.secrets && typeof context.secrets.onDidChange === 'function') {
-        secretsWatcher = context.secrets.onDidChange(event => {
-            if (!event || event.key !== SESSION_SECRET_KEY) return;
-            if (!context.secrets || typeof context.secrets.get !== 'function') return;
-            const previous = sessionKey;
-            sessionEpoch++;
-            const epoch = sessionEpoch;
-            Promise.resolve()
-                .then(() => context.secrets.get(SESSION_SECRET_KEY))
-                .then(stored => {
-                    const applied = applyStoredSessionKey(stored, epoch);
-                    if (!applied || !applied.next || applied.next === previous) return;
-                    void monitor.executeCycle('change');
-                })
-                .catch(() => {});
-        });
-    }
+    const secretsWatcher = session.watch();
     // The first audit should see the stored session. secrets.get is async; activate is not.
-    if (secretsReady) {
-        let monitorStarted = false;
-        const startMonitor = () => {
-            if (monitorStarted) return;
-            monitorStarted = true;
-            monitor.start();
-        };
-        const fallback = setTimeout(startMonitor, SECRETS_LOAD_TIMEOUT_MS);
-        void secretsReady.then(applied => {
-            clearTimeout(fallback);
-            // Scanning already started without the key. Apply the workspace policy now.
-            if (monitorStarted && applied?.next) void monitor.executeCycle('change');
-            startMonitor();
-        });
-    } else {
+    const startMonitor = () => {
+        if (monitorStarted) return;
+        monitorStarted = true;
         monitor.start();
-    }
+    };
+    const fallback = setTimeout(startMonitor, SECRETS_LOAD_TIMEOUT_MS);
+    void session.load().finally(() => {
+        clearTimeout(fallback);
+        startMonitor();
+    });
 
     // One wait for startup and for every later list change. Each onDidChange
     // resets it. When it fires, the list has stopped flickering, so a reload
@@ -384,7 +321,7 @@ function activate(context) {
         telemetry,
         getStatus: () => ({
             ...getPaneStatus(context, proxyController),
-            signedIn: Boolean(sessionKey),
+            signedIn: Boolean(session.current()),
             usageTelemetry: telemetry.isEnabled()
         }),
         onSignIn: () => startBrowserSignIn(),
@@ -533,34 +470,21 @@ function activate(context) {
         );
     };
     const startBrowserSignIn = async () => {
-        pendingAuthState = crypto.randomBytes(16).toString('hex');
-        const scheme = (vscode.env && vscode.env.uriScheme) || 'vscode';
-        const extId = (context.extension && context.extension.id) || 'yeeth.dev-guard';
-        const redirectUri = `${scheme}://${extId}/auth`;
-        const url = buildSignInUrl(process.env.DEV_GUARD_TELEMETRY_URL, redirectUri, pendingAuthState);
-        if (vscode.env && typeof vscode.env.openExternal === 'function' && vscode.Uri && typeof vscode.Uri.parse === 'function') {
-            await vscode.env.openExternal(vscode.Uri.parse(url));
+        let state;
+        try {
+            state = await session.beginSignIn();
+        } catch (_error) {
+            void vscode.window.showErrorMessage('DevGuard could not start the pkgscan.dev sign-in: secret storage is unavailable.');
+            return;
         }
+        const redirectUri = `${vscode.env.uriScheme}://${context.extension.id}/auth`;
+        const url = buildSignInUrl(process.env.DEV_GUARD_TELEMETRY_URL, redirectUri, state);
+        await vscode.env.openExternal(vscode.Uri.parse(url));
     };
 
     const signOutSession = async () => {
-        const key = sessionKey;
-        sessionEpoch++;
-        sessionKey = '';
-        pendingAuthState = '';
-        let revoked = !key;
-        if (key) {
-            try {
-                revoked = await telemetry.signOut(key);
-            } catch (_error) {
-                revoked = false;
-            }
-        }
-        try {
-            await context.secrets?.delete?.(SESSION_SECRET_KEY);
-        } catch (_error) { /* ignore */ }
-        pane?.refresh();
-        vscode.window.setStatusBarMessage?.(
+        const revoked = await session.signOut();
+        vscode.window.setStatusBarMessage(
             revoked
                 ? 'DevGuard: signed out of pkgscan.dev'
                 : 'DevGuard: signed out on this editor. pkgscan.dev could not revoke the key.',
@@ -568,84 +492,40 @@ function activate(context) {
         );
     };
 
-    const uriHandler = typeof vscode.window?.registerUriHandler === 'function'
-        ? vscode.window.registerUriHandler({
-            handleUri: async uri => {
-                if (!uri || uri.path !== '/auth') return;
-                const state = pendingAuthState;
-                const parsed = parseAuthCallbackQuery(uri.query, state);
-                if (!parsed.ok) {
-                    // The editor can hand the callback to a window other than the one that opened the browser.
-                    void vscode.window.showErrorMessage?.(parsed.reason === 'not_pending'
-                        ? 'DevGuard: this window did not start a pkgscan.dev sign-in. Finish signing in from the window where you clicked Sign in, or sign in again here.'
-                        : 'DevGuard: sign-in callback could not be verified. Please try signing in again.');
-                    return;
-                }
-                // pkgscan already issued `key`. An abandoned attempt revokes it
-                // so it does not stay valid on the server.
-                const revokeAbandoned = key => { void telemetry.signOut(key).catch(() => {}); };
-                const next = await telemetry.exchangeSignInCode(parsed.code, state);
-                // Sign-out, or a newer Sign in click, replaced this attempt while the
-                // code was being exchanged. Drop the result so it cannot sign the user back in.
-                if (pendingAuthState !== state) {
-                    if (next) revokeAbandoned(next);
-                    return;
-                }
-                if (!next) {
-                    void vscode.window.showErrorMessage?.('DevGuard: pkgscan.dev did not accept the sign-in. It may have expired. Please sign in again.');
-                    return;
-                }
-                const previous = sessionKey;
-                // Persist first. A failed store must leave the previous session,
-                // the in-flight callback state, and the scan untouched.
-                let saved = false;
-                try {
-                    if (typeof context.secrets?.store === 'function') {
-                        await context.secrets.store(SESSION_SECRET_KEY, next);
-                        saved = true;
-                    }
-                } catch (_error) { /* keep the session that is already stored */ }
-                if (pendingAuthState !== state) {
-                    try {
-                        if (saved && await context.secrets.get?.(SESSION_SECRET_KEY) === next) {
-                            await context.secrets.delete?.(SESSION_SECRET_KEY);
-                        }
-                    } catch (_error) { /* the newer session owns the secret */ }
-                    revokeAbandoned(next);
-                    return;
-                }
-                if (!saved) {
-                    void vscode.window.showErrorMessage?.(
-                        previous
-                            ? 'DevGuard could not save the new pkgscan.dev session. Still signed in with the previous one.'
-                            : 'DevGuard could not save the pkgscan.dev session. You are not signed in.'
-                    );
-                    return;
-                }
-                sessionEpoch++;
-                sessionKey = next;
-                pendingAuthState = '';
-                pane?.refresh();
-                let revoked = true;
-                if (previous && previous !== next) {
-                    try {
-                        revoked = await telemetry.signOut(previous);
-                    } catch (_error) {
-                        revoked = false;
-                    }
-                }
-                vscode.window.setStatusBarMessage?.(
-                    revoked === false
-                        ? 'DevGuard: signed in to pkgscan.dev. The previous session could not be revoked.'
-                        : 'DevGuard: signed in to pkgscan.dev',
-                    revoked === false ? 4000 : 3000
-                );
-                telemetry.record('manual_scan_triggered', { from: 'signin' });
-                void telemetry.flush();
-                void monitor.executeCycle('manual');
+    const SIGN_IN_ERRORS = {
+        not_pending: 'DevGuard: no pkgscan.dev sign-in is in progress, or it expired. Click Sign in to start again.',
+        refused: 'DevGuard: pkgscan.dev did not accept the sign-in. It may have expired. Please sign in again.'
+    };
+    const uriHandler = vscode.window.registerUriHandler({
+        handleUri: async uri => {
+            if (uri.path !== '/auth') return;
+            const result = await session.completeSignIn(uri.query);
+            if (result.status === 'abandoned') return;
+            if (result.status === 'invalid') {
+                void vscode.window.showErrorMessage(SIGN_IN_ERRORS[result.reason]
+                    || 'DevGuard: sign-in callback could not be verified. Please try signing in again.');
+                return;
             }
-        })
-        : { dispose() {} };
+            if (result.status === 'refused') {
+                void vscode.window.showErrorMessage(SIGN_IN_ERRORS.refused);
+                return;
+            }
+            if (result.status === 'not_saved') {
+                void vscode.window.showErrorMessage(result.previous
+                    ? 'DevGuard could not save the new pkgscan.dev session. Still signed in with the previous one.'
+                    : 'DevGuard could not save the pkgscan.dev session. You are not signed in.');
+                return;
+            }
+            vscode.window.setStatusBarMessage(
+                result.previousRevoked
+                    ? 'DevGuard: signed in to pkgscan.dev'
+                    : 'DevGuard: signed in to pkgscan.dev. The previous session could not be revoked.',
+                result.previousRevoked ? 3000 : 4000
+            );
+            telemetry.record('manual_scan_triggered', { from: 'signin' });
+            void telemetry.flush();
+        }
+    });
 
     const commandDisposables = [
         'devGuard.checkExtensions',
@@ -681,7 +561,7 @@ function activate(context) {
     context.subscriptions.push(
         monitor, outputChannel, pane, proxyController, proxyConfigWatcher,
         allowlistWatcher, auditWatcher, taskInterceptor, workspaceWatchers,
-        ...(secretsWatcher ? [secretsWatcher] : []),
+        secretsWatcher,
         ...commandDisposables
     );
     context.subscriptions.push({ dispose: () => { telemetry.dispose(); settledInstallSync.dispose(); } });
@@ -851,9 +731,9 @@ function resolveRegistry(context) {
  * is still running.)
  */
 const removedThisSession = new Set();
-// Deny-list uninstalls that failed and were already reported. Each scan still
-// retries them, since a failure can be transient, but warns only once.
-const denyFailureReported = new Set();
+// Ids whose deny-list uninstall failed on the last scan. Each scan retries
+// them, since a failure can be transient, but warns only when one starts failing.
+let failingDenyIds = new Set();
 // The last auto-removal, so a later scan can show the reload toast again
 // after the extension has already dropped off the installed list.
 let pendingReloadNotice = null;
@@ -1161,23 +1041,26 @@ function classifySource(source) {
  * Uninstalls extensions the workspace deny list still sees on this machine.
  * Workspace policy always wins: this ignores `devGuard.removalMode` and the
  * local allowlist. Only a workspace allow entry keeps a denied extension.
+ * With no policy (signed out) nothing is removed.
  */
 async function enforceOrgDenyList(policy, telemetry, history, audit, provenance, editorRegistry, protectId) {
-    const installed = (vscode.extensions.all || []).filter(ext => isStillOnDisk(ext));
     // A workspace deny entry for this extension is not honored. Uninstalling the
     // extension that enforces the list would leave every other deny entry unenforced.
     const selfId = String(protectId || 'yeeth.dev-guard').toLowerCase();
-    const targets = policyRemovals(
-        installed.filter(ext => String(ext.id || '').toLowerCase() !== selfId),
-        policy,
-        { provenance, editorRegistry }
-    );
-    if (targets.length === 0) return [];
+    const targets = policy
+        ? policyRemovals(
+            (vscode.extensions.all || []).filter(ext => isStillOnDisk(ext) && String(ext.id || '').toLowerCase() !== selfId),
+            policy,
+            { provenance, editorRegistry }
+        )
+        : [];
     const findings = targets.map(extension => ({
         extension,
         advisory: { severity: 'high', title: 'Denied by the workspace extension list' }
     }));
-    const { removed, failed = [] } = await uninstallFindings(vscode, findings, telemetry, 'policy_uninstalled');
+    const { removed, failed } = findings.length > 0
+        ? await uninstallFindings(vscode, findings, telemetry, 'policy_uninstalled')
+        : { removed: [], failed: [] };
     if (removed.length > 0) {
         noteExtensionRemoved(history, audit, removed, 'policy');
         // Not awaited: the toast resolves only when the user closes it, and the
@@ -1192,12 +1075,9 @@ async function enforceOrgDenyList(policy, telemetry, history, audit, provenance,
             }
         });
     }
-    const newlyFailed = failed.filter(item => {
-        const id = String(item.extension.id || '').toLowerCase();
-        if (denyFailureReported.has(id)) return false;
-        denyFailureReported.add(id);
-        return true;
-    });
+    const failingBefore = failingDenyIds;
+    failingDenyIds = new Set(failed.map(item => String(item.extension.id || '').toLowerCase()));
+    const newlyFailed = failed.filter(item => !failingBefore.has(String(item.extension.id || '').toLowerCase()));
     if (newlyFailed.length > 0) {
         for (const item of newlyFailed) {
             audit?.record({
@@ -1251,12 +1131,10 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
         }
         // Ids removed by the deny list this pass. The advisory match must not
         // uninstall or warn about them again in the same scan.
-        const policyRemoved = new Set(orgPolicy
-            ? await enforceOrgDenyList(
-                orgPolicy, telemetry, history, audit, provenanceMap, editorRegistry,
-                (context.extension && context.extension.id) || 'yeeth.dev-guard'
-            )
-            : []);
+        const policyRemoved = new Set(await enforceOrgDenyList(
+            orgPolicy, telemetry, history, audit, provenanceMap, editorRegistry,
+            (context.extension && context.extension.id) || 'yeeth.dev-guard'
+        ));
         const stillInstalled = allExtensions.filter(ext => !policyRemoved.has(String(ext && ext.id || '').toLowerCase()));
 
         const pkgscan = await getPkgscanAdvisories(context, { trigger, registry: queryRegistry, telemetry });
