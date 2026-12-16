@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
     policyEndpoint,
+    signOutEndpoint,
     installationFingerprint,
     buildSignInUrl,
     parseAuthCallbackQuery,
@@ -19,6 +20,10 @@ test('policy endpoint and browser sign-in URL derive from the telemetry endpoint
     assert.equal(
         policyEndpoint('http://127.0.0.1:3001/api/telemetry/dev-guard'),
         'http://127.0.0.1:3001/api/telemetry/dev-guard/policy'
+    );
+    assert.equal(
+        signOutEndpoint('http://127.0.0.1:3001/api/telemetry/dev-guard'),
+        'http://127.0.0.1:3001/api/telemetry/dev-guard/sign-out'
     );
     assert.equal(
         buildSignInUrl(
@@ -72,8 +77,8 @@ test('a malformed policy body yields empty lists instead of throwing', () => {
     const policy = parseExtensionPolicy({
         extensionPolicy: { allow: 'ok.ext', deny: ['Evil.Ext', 42, '../x', null], remove: { id: 'a.b' } }
     });
-    assert.deepEqual([...policy.allow], []);
-    assert.deepEqual([...policy.deny], ['evil.ext']);
+    assert.deepEqual(policy.allow, []);
+    assert.deepEqual(policy.deny, [{ id: 'evil.ext', registry: 'all' }]);
 });
 
 test('setup section renders Sign in when signed out and Sign out when signed in', () => {
@@ -105,6 +110,23 @@ test('deny list removals skip the allow list and builtin extensions', () => {
         }
     }));
     assert.deepEqual(removals.map(ext => ext.id), ['evil.ext']);
+});
+
+test('a marketplace deny does not remove the same extension from another marketplace', () => {
+    const installed = [
+        { id: 'shared.ext', registry: 'cursor-marketplace' },
+        { id: 'shared.ext', registry: 'vscode-marketplace' },
+        { id: 'shared.ext', source: 'vsix' }
+    ];
+    const removals = policyRemovals(installed, parseExtensionPolicy({
+        extensionPolicy: {
+            allow: [],
+            deny: [{ id: 'shared.ext', registry: 'cursor-marketplace' }],
+            remove: []
+        }
+    }));
+    assert.equal(removals.length, 1);
+    assert.equal(removals[0].registry, 'cursor-marketplace');
 });
 
 test('installed payload keeps id, version, enablement, install date, hash, and source', () => {
@@ -242,7 +264,10 @@ test('telemetry flush omits seatToken and extensions when token is empty, and at
     assert.match(requests[2].url, /\/api\/telemetry\/dev-guard\/policy$/);
     assert.equal(requests[2].headers.authorization, 'Bearer seat_test_token_123');
     assert.equal(requests[2].headers['x-devguard-fingerprint'], installationFingerprint('machine-a', 'Cursor'));
-    assert.deepEqual(policy, { allow: new Set(['allowed.ext']), deny: new Set(['denied.ext']) });
+    assert.deepEqual(policy, {
+        allow: [{ id: 'allowed.ext', registry: 'all' }],
+        deny: [{ id: 'denied.ext', registry: 'all' }]
+    });
 });
 
 test('audit cycle uninstalls workspace-denied extension and skips workspace-allowed advisory match', async () => {

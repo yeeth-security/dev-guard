@@ -26,6 +26,7 @@ const {
     buildSignInUrl,
     parseAuthCallbackQuery,
     policyRemovals,
+    extensionAllowedByWorkspace,
     loadInstallTimes
 } = require('./orgPolicy');
 const {
@@ -468,13 +469,27 @@ function activate(context) {
     };
 
     const signOutSession = async () => {
+        const key = sessionKey;
         sessionKey = '';
         pendingAuthState = '';
+        let revoked = !key;
+        if (key) {
+            try {
+                revoked = await telemetry.signOut(key);
+            } catch (_error) {
+                revoked = false;
+            }
+        }
         try {
             await context.secrets?.delete?.(SESSION_SECRET_KEY);
         } catch (_error) { /* ignore */ }
         pane?.refresh();
-        vscode.window.setStatusBarMessage?.('DevGuard: signed out of pkgscan.dev', 3000);
+        vscode.window.setStatusBarMessage?.(
+            revoked
+                ? 'DevGuard: signed out of pkgscan.dev'
+                : 'DevGuard: signed out on this editor. pkgscan.dev could not revoke the key.',
+            4000
+        );
     };
 
     const uriHandler = typeof vscode.window?.registerUriHandler === 'function'
@@ -1006,9 +1021,9 @@ function classifySource(source) {
  * Workspace policy always wins: this ignores `devGuard.removalMode` and the
  * local allowlist. Only a workspace allow entry keeps a denied extension.
  */
-async function enforceOrgDenyList(policy, telemetry, history, audit) {
+async function enforceOrgDenyList(policy, telemetry, history, audit, provenance, editorRegistry) {
     const installed = (vscode.extensions.all || []).filter(ext => isStillOnDisk(ext));
-    const targets = policyRemovals(installed, policy);
+    const targets = policyRemovals(installed, policy, { provenance, editorRegistry });
     if (targets.length === 0) return;
     const findings = targets.map(extension => ({
         extension,
@@ -1071,13 +1086,17 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
         const orgPolicy = await telemetry?.pullExtensionPolicy?.();
         const allow = readAllowlist(vscode);
         if (orgPolicy) {
-            await enforceOrgDenyList(orgPolicy, telemetry, history, audit);
-            for (const id of orgPolicy.allow) allow.add(id);
+            await enforceOrgDenyList(orgPolicy, telemetry, history, audit, provenanceMap, editorRegistry);
+            for (const entry of orgPolicy.allow) {
+                if (entry.registry === 'all') allow.add(entry.id);
+            }
         }
         const matched = entries.length > 0
             ? findMatchingAdvisories(allExtensions, entries, provenanceMap, editorRegistry)
             : [];
-        const found = filterLiveFindings(matched, allow);
+        const found = filterLiveFindings(matched, allow).filter(finding =>
+            !orgPolicy || !extensionAllowedByWorkspace(orgPolicy, finding.extension, provenanceMap, editorRegistry)
+        );
         const freshEngineFlags = await appendRevokedEngineThreats(found, allExtensions, allow, editorRegistry, audit);
         if (freshEngineFlags.length > 0) {
             forgetExtensionsInLedger(context, freshEngineFlags);

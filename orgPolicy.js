@@ -19,6 +19,10 @@ function policyEndpoint(telemetryEndpoint) {
     return `${String(telemetryEndpoint || DEFAULT_ENDPOINT).replace(/\/+$/, '')}/policy`;
 }
 
+function signOutEndpoint(telemetryEndpoint) {
+    return `${String(telemetryEndpoint || DEFAULT_ENDPOINT).replace(/\/+$/, '')}/sign-out`;
+}
+
 /**
  * Builds the external browser sign-in URL on the pkgscan origin, passing
  * the editor callback URI (`<scheme>://<publisher>.<name>/auth`) and a
@@ -122,34 +126,83 @@ function installedExtensionPayload(extensions) {
     return out;
 }
 
-function extensionIdSet(list) {
-    const ids = new Set();
-    for (const id of Array.isArray(list) ? list : []) {
-        if (typeof id === 'string' && EXTENSION_ID.test(id)) ids.add(id.toLowerCase());
+const POLICY_REGISTRIES = new Set(['vscode-marketplace', 'openvsx', 'cursor-marketplace']);
+
+function policyEntry(item) {
+    const rawId = typeof item === 'string' ? item : item && item.id;
+    if (typeof rawId !== 'string' || !EXTENSION_ID.test(rawId)) return null;
+    const rawRegistry = typeof item === 'string' ? 'all' : String(item.registry || 'all').trim().toLowerCase();
+    return {
+        id: rawId.toLowerCase(),
+        registry: POLICY_REGISTRIES.has(rawRegistry) ? rawRegistry : 'all'
+    };
+}
+
+function policyEntryList(list) {
+    const out = [];
+    const seen = new Set();
+    for (const item of Array.isArray(list) ? list : []) {
+        const entry = policyEntry(item);
+        if (!entry) continue;
+        const key = `${entry.registry}\n${entry.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(entry);
     }
-    return ids;
+    return out;
 }
 
 /**
- * Turns the server's policy body into `{ allow, deny }` sets of lowercase ids,
- * or null when there is no policy. `deny` is the workspace list and `remove`
- * is the server's hint for this machine. Both mean "uninstall if present".
+ * Gallery installs carry the editor's marketplace. Sideloads have none, so
+ * only an "all marketplaces" rule applies to them.
+ */
+function installedRegistry(ext, provenance, editorRegistry) {
+    if (ext && typeof ext.registry === 'string' && POLICY_REGISTRIES.has(ext.registry)) return ext.registry;
+    const prov = provenance && provenance.get(String(ext && ext.id || '').toLowerCase());
+    if (prov && prov.source === 'gallery' && editorRegistry && POLICY_REGISTRIES.has(editorRegistry)) {
+        return editorRegistry;
+    }
+    return null;
+}
+
+function entryApplies(ruleRegistry, installedRegistry) {
+    if (!ruleRegistry || ruleRegistry === 'all') return true;
+    return ruleRegistry === installedRegistry;
+}
+
+/**
+ * Turns the server's policy body into allow and deny entries, or null when
+ * there is no policy. `remove` is the server's hint for this machine and is
+ * merged into deny. A string id means every marketplace.
  */
 function parseExtensionPolicy(body) {
     const policy = body && body.extensionPolicy;
     if (!policy || typeof policy !== 'object') return null;
     return {
-        allow: extensionIdSet(policy.allow),
-        deny: new Set([...extensionIdSet(policy.deny), ...extensionIdSet(policy.remove)])
+        allow: policyEntryList(policy.allow),
+        deny: policyEntryList([...(Array.isArray(policy.deny) ? policy.deny : []), ...(Array.isArray(policy.remove) ? policy.remove : [])])
     };
 }
 
+function extensionAllowedByWorkspace(policy, ext, provenance, editorRegistry) {
+    if (!policy || !ext) return false;
+    const id = String(ext.id || '').toLowerCase();
+    const registry = installedRegistry(ext, provenance, editorRegistry);
+    return policy.allow.some(entry => entry.id === id && entryApplies(entry.registry, registry));
+}
+
 /** Installed extensions the policy denies. A workspace allow entry wins over deny. */
-function policyRemovals(extensions, policy) {
+function policyRemovals(extensions, policy, context) {
+    const provenance = context && context.provenance;
+    const editorRegistry = context && context.editorRegistry;
     return (Array.isArray(extensions) ? extensions : []).filter(ext => {
         if (!ext || (ext.packageJSON && ext.packageJSON.isBuiltin)) return false;
         const id = String(ext.id || '').toLowerCase();
-        return policy.deny.has(id) && !policy.allow.has(id);
+        if (!id || !policy) return false;
+        const registry = installedRegistry(ext, provenance, editorRegistry);
+        const denied = policy.deny.some(entry => entry.id === id && entryApplies(entry.registry, registry));
+        const allowed = policy.allow.some(entry => entry.id === id && entryApplies(entry.registry, registry));
+        return denied && !allowed;
     });
 }
 
@@ -160,11 +213,13 @@ module.exports = {
     SESSION_KEY_MAX,
     SESSION_SECRET_KEY,
     policyEndpoint,
+    signOutEndpoint,
     installationFingerprint,
     buildSignInUrl,
     parseAuthCallbackQuery,
     installedExtensionPayload,
     parseExtensionPolicy,
+    extensionAllowedByWorkspace,
     policyRemovals,
     loadInstallTimes
 };

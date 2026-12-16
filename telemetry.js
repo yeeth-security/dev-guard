@@ -34,6 +34,7 @@ const {
     EXTENSION_VERSION,
     SESSION_KEY_MAX,
     policyEndpoint,
+    signOutEndpoint,
     installedExtensionPayload,
     installationFingerprint,
     parseExtensionPolicy
@@ -317,7 +318,31 @@ function createTelemetry(context, options = {}) {
         }
     }
 
-    return { isEnabled, record, recordState, recordOnce, flush, pullExtensionPolicy, showNoticeOnce, dispose };
+    /**
+     * Asks pkgscan to forget this seat key. Returns false when the server
+     * cannot be reached; the caller still clears the key on this editor.
+     */
+    async function signOut(token) {
+        const key = String(token || readSeatToken() || '').trim().slice(0, SESSION_KEY_MAX);
+        if (!key) return false;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
+        if (typeof timer.unref === 'function') timer.unref();
+        try {
+            const response = await fetchImpl(signOutEndpoint(endpoint), {
+                method: 'POST',
+                headers: { authorization: `Bearer ${key}` },
+                signal: controller.signal
+            });
+            return response.ok;
+        } catch (_error) {
+            return false;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    return { isEnabled, record, recordState, recordOnce, flush, pullExtensionPolicy, signOut, showNoticeOnce, dispose };
 }
 
 module.exports = { createTelemetry, bucketCount, bucketDuration, sanitizeProps, stateFingerprint };
