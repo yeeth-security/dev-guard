@@ -262,13 +262,17 @@ function createTelemetry(context, options = {}) {
                 }
                 payload.extensions = installedExtensionPayload(installed);
                 if (JSON.stringify(payload).length > MAX_INVENTORY_JSON) {
+                    const rows = payload.extensions;
+                    payload.extensions = [];
                     payload.inventoryTruncated = true;
-                    while (
-                        payload.extensions.length > 0
-                        && JSON.stringify(payload).length > MAX_INVENTORY_JSON
-                    ) {
-                        payload.extensions.pop();
+                    let length = JSON.stringify(payload).length;
+                    let kept = 0;
+                    for (; kept < rows.length; kept++) {
+                        // A row after the first also adds its comma separator.
+                        length += JSON.stringify(rows[kept]).length + (kept > 0 ? 1 : 0);
+                        if (length > MAX_INVENTORY_JSON) break;
                     }
+                    payload.extensions = rows.slice(0, kept);
                 }
             }
             const response = await fetchImpl(endpoint, {

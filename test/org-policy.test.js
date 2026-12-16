@@ -12,6 +12,9 @@ const {
 } = require('../orgPolicy');
 const { renderParts } = require('../ui/paneHtml');
 
+// Mirrors the request body cap in telemetry.js.
+const MAX_INVENTORY_JSON = 80 * 1024;
+
 test('policy endpoint and browser sign-in URL derive from the telemetry endpoint', () => {
     assert.equal(
         policyEndpoint('https://www.pkgscan.dev/api/telemetry/dev-guard'),
@@ -241,12 +244,14 @@ test('telemetry flush omits the session key and extensions when the key is empty
     let postGate = Promise.resolve();
     const sha = 'b'.repeat(64);
     let inventoryThrows = false;
+    let bigInventory = null;
     const telemetry = createTelemetry(context, {
         vscodeApi: vscodeStub,
         autoFlushMs: 0,
         getSessionKey: () => currentToken,
         getInstalledExtensions: () => {
             if (inventoryThrows) throw new Error('inventory failed');
+            if (bigInventory) return bigInventory;
             return [
                 {
                     id: 'good.ext',
@@ -358,6 +363,29 @@ test('telemetry flush omits the session key and extensions when the key is empty
     assert.equal(last.method, 'POST');
     assert.equal(last.body.sessionKey, sessionKey);
     assert.deepEqual(last.body.extensions, []);
+
+    // An inventory over the body cap keeps the longest prefix that fits and flags the cut.
+    inventoryThrows = false;
+    bigInventory = Array.from({ length: 1000 }, (_, i) => ({
+        id: `publisher${i}.extension-with-a-long-name-${i}`,
+        packageJSON: { version: `1.0.${i}` },
+        installedAt: '2026-01-02T00:00:00.000Z',
+        sha256: sha,
+        source: 'gallery',
+        registry: 'openvsx'
+    }));
+    const fullRows = installedExtensionPayload(bigInventory);
+    telemetry.record('audit_completed', { trigger: 'manual' });
+    await telemetry.flush();
+    const truncated = requests[requests.length - 1].body;
+    const kept = truncated.extensions.length;
+    assert.equal(truncated.inventoryTruncated, true);
+    assert.ok(kept > 0 && kept < fullRows.length);
+    assert.deepEqual(truncated.extensions, fullRows.slice(0, kept));
+    assert.ok(JSON.stringify(truncated).length <= MAX_INVENTORY_JSON);
+    const oneMore = { ...truncated, extensions: fullRows.slice(0, kept + 1) };
+    assert.ok(JSON.stringify(oneMore).length > MAX_INVENTORY_JSON);
+    bigInventory = null;
 
     // Events queued while a flush is waiting are sent by that flush, not dropped.
     inventoryThrows = false;
@@ -585,6 +613,26 @@ test('audit cycle uninstalls workspace-denied extension and skips workspace-allo
         assert.equal(events.filter(e => e.name === 'auto_uninstalled').length, 0);
         assert.equal(events.filter(e => e.name === 'malicious_found').length, 0);
         assert.equal(auditEvents.filter(e => e.type === 'removed' && e.id === 'Feed.And.Deny').length, 1);
+
+        // A deny-list uninstall that keeps failing is retried every scan but reported once.
+        fakeVscode.extensions.all.push({ id: 'Stuck.Ext', packageJSON: { version: '5.0.0' } });
+        workspacePolicy.deny.push({ id: 'stuck.ext', registry: 'all' });
+        const executeCommand = fakeVscode.commands.executeCommand;
+        fakeVscode.commands.executeCommand = async (cmd, arg) => {
+            await executeCommand(cmd, arg);
+            if (arg === 'Stuck.Ext') throw new Error('another extension depends on it');
+        };
+        uninstalled.length = 0;
+        warnings.length = 0;
+        auditEvents.length = 0;
+        await checkAndReportMaliciousExtensions(context, signedInChange, { show() {}, appendLine() {} }, 'manual', null, audit);
+        await checkAndReportMaliciousExtensions(context, signedInChange, { show() {}, appendLine() {} }, 'poll', null, audit);
+        assert.equal(uninstalled.filter(id => id === 'Stuck.Ext').length, 2);
+        assert.deepEqual(
+            auditEvents.filter(e => e.type === 'policy_failed'),
+            [{ type: 'policy_failed', id: 'Stuck.Ext', version: '5.0.0', detail: 'workspace deny list' }]
+        );
+        assert.equal(warnings.filter(w => /could not uninstall/.test(w)).length, 1);
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

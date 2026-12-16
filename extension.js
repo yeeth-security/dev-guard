@@ -801,6 +801,9 @@ function resolveRegistry(context) {
  * is still running.)
  */
 const removedThisSession = new Set();
+// Deny-list uninstalls that failed and were already reported. Each scan still
+// retries them, since a failure can be transient, but warns only once.
+const denyFailureReported = new Set();
 // The last auto-removal, so a later scan can show the reload toast again
 // after the extension has already dropped off the installed list.
 let pendingReloadNotice = null;
@@ -1135,8 +1138,14 @@ async function enforceOrgDenyList(policy, telemetry, history, audit, provenance,
             }
         });
     }
-    if (failed.length > 0) {
-        for (const item of failed) {
+    const newlyFailed = failed.filter(item => {
+        const id = String(item.extension.id || '').toLowerCase();
+        if (denyFailureReported.has(id)) return false;
+        denyFailureReported.add(id);
+        return true;
+    });
+    if (newlyFailed.length > 0) {
+        for (const item of newlyFailed) {
             audit?.record({
                 type: 'policy_failed',
                 id: item.extension.id,
@@ -1145,7 +1154,7 @@ async function enforceOrgDenyList(policy, telemetry, history, audit, provenance,
             });
         }
         void vscode.window.showWarningMessage(
-            `DevGuard could not uninstall ${failed.length} extension${failed.length === 1 ? '' : 's'} on your workspace deny list.`
+            `DevGuard could not uninstall ${newlyFailed.length} extension${newlyFailed.length === 1 ? '' : 's'} on your workspace deny list.`
         );
     }
     return removed.map(item => String(item.extension.id || '').toLowerCase());
