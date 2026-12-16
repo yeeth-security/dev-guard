@@ -23,7 +23,7 @@
 const vscode = require('vscode');
 const crypto = require('crypto');
 const os = require('os');
-const { policyEndpoint, installedExtensionPayload } = require('./orgPolicy');
+const { policyEndpoint, installedExtensionPayload, installationFingerprint } = require('./orgPolicy');
 
 const DEFAULT_ENDPOINT = 'https://www.pkgscan.dev/api/telemetry/dev-guard';
 const INSTALL_ID_KEY = 'devGuard.installId';
@@ -129,6 +129,10 @@ function createTelemetry(context, options = {}) {
     const endpoint = process.env.DEV_GUARD_TELEMETRY_URL || DEFAULT_ENDPOINT;
     const installId = getOrCreateInstallId(context);
     const sessionId = crypto.randomUUID();
+    const appName = vscodeApi.env.appName || 'unknown';
+    const fingerprint =
+        installationFingerprint(vscodeApi.env && vscodeApi.env.machineId, appName) ||
+        installationFingerprint(installId, appName);
     const queue = [];
     const extensionPackage = (context.extension && context.extension.packageJSON) || {};
 
@@ -221,6 +225,7 @@ function createTelemetry(context, options = {}) {
             };
             if (seatToken) {
                 payload.seatToken = seatToken;
+                if (fingerprint) payload.fingerprint = fingerprint;
                 const installed = typeof options.getInstalledExtensions === 'function'
                     ? options.getInstalledExtensions()
                     : [];
@@ -283,9 +288,11 @@ function createTelemetry(context, options = {}) {
         const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
         if (typeof timer.unref === 'function') timer.unref();
         try {
+            const headers = { authorization: `Bearer ${token}` };
+            if (fingerprint) headers['x-devguard-fingerprint'] = fingerprint;
             const response = await fetchImpl(policyEndpoint(endpoint), {
                 method: 'GET',
-                headers: { authorization: `Bearer ${token}` },
+                headers,
                 signal: controller.signal
             });
             if (!response.ok) return null;

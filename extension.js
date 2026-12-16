@@ -203,11 +203,13 @@ function activate(context) {
             const all = vscode.extensions.all || [];
             const times = loadInstallTimes(context.extensionPath);
             const provenance = loadExtensionProvenance(all);
+            const editorRegistry = resolveRegistry(context).registry;
             const hashed = new Map(
                 hashExtensions(all, provenance).map(row => [String(row.id).toLowerCase(), row])
             );
             return all.map(ext => {
                 const meta = hashed.get(String(ext.id || '').toLowerCase());
+                const fromGallery = meta && meta.source === 'gallery';
                 return {
                     id: ext.id,
                     packageJSON: ext.packageJSON,
@@ -215,7 +217,8 @@ function activate(context) {
                     enabled: ext.enabled,
                     installedAt: times.get(String(ext.id || '').toLowerCase()) || null,
                     sha256: meta && meta.hash,
-                    source: meta && meta.source
+                    source: meta && meta.source,
+                    registry: fromGallery ? editorRegistry : null
                 };
             });
         }

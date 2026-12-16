@@ -5,6 +5,7 @@
  * Nothing in this file touches the editor API.
  */
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -59,6 +60,18 @@ function parseAuthCallbackQuery(query, expectedState = '') {
     return { ok: true, key: rawKey };
 }
 
+/**
+ * Stable id for one IDE on one computer. `machineId` is the editor's machine
+ * id. The raw value is not sent; the result is a SHA-256 hex digest.
+ * Returns null when either part is missing.
+ */
+function installationFingerprint(machineId, appName) {
+    const machine = String(machineId || '').trim();
+    const app = String(appName || '').trim().toLowerCase();
+    if (!machine || !app) return null;
+    return crypto.createHash('sha256').update(`devguard-install\n${machine}\n${app}`).digest('hex');
+}
+
 function extensionEnabled(ext) {
     if (!ext) return false;
     if (typeof ext.isEnabled === 'boolean') return ext.isEnabled;
@@ -103,6 +116,13 @@ function installedExtensionPayload(extensions) {
         if (source === 'gallery' || source === 'vsix' || source === 'resource' || source === 'file' || source === 'git') {
             row.source = source;
         }
+        const registry = typeof ext.registry === 'string' ? ext.registry.trim().toLowerCase() : '';
+        if (
+            row.source === 'gallery'
+            && (registry === 'vscode-marketplace' || registry === 'openvsx' || registry === 'cursor-marketplace')
+        ) {
+            row.registry = registry;
+        }
         out.push(row);
         if (out.length >= 200) break;
     }
@@ -111,7 +131,12 @@ function installedExtensionPayload(extensions) {
 
 function policyRemovals(extensions, policy) {
     const allow = new Set((policy && policy.allow || []).map(id => String(id).toLowerCase()));
-    const remove = new Set((policy && policy.remove || []).map(id => String(id).toLowerCase()));
+    // Deny is the workspace list. `remove` is the server's hint for this
+    // machine. Uninstall either when it is actually installed here.
+    const remove = new Set(
+        [...(policy && policy.deny || []), ...(policy && policy.remove || [])]
+            .map(id => String(id).toLowerCase())
+    );
     return (Array.isArray(extensions) ? extensions : []).filter(ext => {
         if (!ext || (ext.packageJSON && ext.packageJSON.isBuiltin)) return false;
         const id = String(ext.id || '').toLowerCase();
@@ -122,6 +147,7 @@ function policyRemovals(extensions, policy) {
 module.exports = {
     SESSION_SECRET_KEY,
     policyEndpoint,
+    installationFingerprint,
     buildSignInUrl,
     parseAuthCallbackQuery,
     installedExtensionPayload,

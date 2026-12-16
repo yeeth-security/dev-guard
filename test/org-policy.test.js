@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
     policyEndpoint,
+    installationFingerprint,
     buildSignInUrl,
     parseAuthCallbackQuery,
     policyRemovals,
@@ -26,6 +27,17 @@ test('policy endpoint and browser sign-in URL derive from the telemetry endpoint
         ),
         'http://127.0.0.1:3001/auth/dev-guard?redirect_uri=cursor%3A%2F%2Fyeeth.dev-guard%2Fauth&state=abc123'
     );
+});
+
+test('installation fingerprint is a stable hash of machine and IDE', () => {
+    const cursor = installationFingerprint('machine-a', 'Cursor');
+    const code = installationFingerprint('machine-a', 'Visual Studio Code');
+    const other = installationFingerprint('machine-b', 'Cursor');
+    assert.equal(cursor, installationFingerprint('machine-a', 'cursor'));
+    assert.match(cursor, /^[a-f0-9]{64}$/);
+    assert.notEqual(cursor, code);
+    assert.notEqual(cursor, other);
+    assert.equal(installationFingerprint('', 'Cursor'), null);
 });
 
 test('auth URI callback verifies CSRF state and extracts session key', () => {
@@ -82,9 +94,11 @@ test('installed payload keeps id, version, enablement, install date, hash, and s
             enabled: true,
             installedAt: '2026-01-02T00:00:00.000Z',
             sha256: hash.toUpperCase(),
-            source: 'gallery'
+            source: 'gallery',
+            registry: 'cursor-marketplace'
         },
         { id: 'gone.ext', packageJSON: { version: '1.0.0' }, isEnabled: false, source: 'unknown', sha256: 'nope' },
+        { id: 'local.vsix', packageJSON: { version: '1.0.0' }, source: 'vsix', registry: 'vscode-marketplace' },
         { id: '../secret', packageJSON: { version: '1' } }
     ]);
     assert.deepEqual(payload, [
@@ -94,9 +108,11 @@ test('installed payload keeps id, version, enablement, install date, hash, and s
             enabled: true,
             installedAt: '2026-01-02T00:00:00.000Z',
             sha256: hash,
-            source: 'gallery'
+            source: 'gallery',
+            registry: 'cursor-marketplace'
         },
-        { id: 'gone.ext', version: '1.0.0', enabled: false }
+        { id: 'gone.ext', version: '1.0.0', enabled: false },
+        { id: 'local.vsix', version: '1.0.0', enabled: true, source: 'vsix' }
     ]);
 });
 
@@ -105,7 +121,13 @@ test('telemetry flush omits seatToken and extensions when token is empty, and at
     const vscodeStub = {
         version: '1.145.1',
         UIKind: { Desktop: 1, Web: 2 },
-        env: { appName: 'Cursor', appHost: 'desktop', uiKind: 1, isTelemetryEnabled: true },
+        env: {
+            appName: 'Cursor',
+            appHost: 'desktop',
+            uiKind: 1,
+            isTelemetryEnabled: true,
+            machineId: 'machine-a'
+        },
         workspace: {
             getConfiguration: () => ({ get: () => true })
         }
@@ -163,11 +185,12 @@ test('telemetry flush omits seatToken and extensions when token is empty, and at
         }
     });
 
-    // Empty seat token: neither seatToken nor extensions is sent, and GET policy does not fire.
+    // Empty seat token: seatToken, fingerprint, and extensions are omitted, and GET policy does not fire.
     telemetry.record('audit_completed', { trigger: 'manual' });
     await telemetry.flush();
     assert.equal(requests.length, 1);
     assert.equal('seatToken' in requests[0].body, false);
+    assert.equal('fingerprint' in requests[0].body, false);
     assert.equal('extensions' in requests[0].body, false);
     assert.equal(await telemetry.pullExtensionPolicy(), null);
     assert.equal(requests.length, 1);
@@ -179,6 +202,7 @@ test('telemetry flush omits seatToken and extensions when token is empty, and at
     await telemetry.flush();
     assert.equal(requests.length, 2);
     assert.equal(requests[1].body.seatToken, 'seat_test_token_123');
+    assert.equal(requests[1].body.fingerprint, installationFingerprint('machine-a', 'Cursor'));
     assert.deepEqual(requests[1].body.extensions, [
         {
             id: 'good.ext',
@@ -195,6 +219,7 @@ test('telemetry flush omits seatToken and extensions when token is empty, and at
     assert.equal(requests[2].method, 'GET');
     assert.match(requests[2].url, /\/api\/telemetry\/dev-guard\/policy$/);
     assert.equal(requests[2].headers.authorization, 'Bearer seat_test_token_123');
+    assert.equal(requests[2].headers['x-devguard-fingerprint'], installationFingerprint('machine-a', 'Cursor'));
     assert.deepEqual(policy, {
         allow: ['allowed.ext'],
         deny: ['denied.ext'],
