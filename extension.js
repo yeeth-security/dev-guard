@@ -20,7 +20,7 @@ const vscode = require('vscode');
 const path = require('path');
 const fs = require('fs');
 const { createTelemetry, bucketCount, bucketDuration } = require('./telemetry');
-const { buildSignInUrl, policyRemovals, workspaceOverridesAdvisory } = require('./orgPolicy');
+const { buildSignInUrl, policyRemovals, workspaceOverridesAdvisory, disabledExtensionRows } = require('./orgPolicy');
 const { createSession } = require('./session');
 const {
     loadSyncState,
@@ -179,10 +179,60 @@ function getRemovalMode() {
  * The 'activationEvents' in package.json determine when this runs.
  * @param {vscode.ExtensionContext} context
  */
+/**
+ * Extensions still listed in `extensions.json` but absent from the editor's
+ * live list. Those are installed and turned off. A missing manifest leaves
+ * the report as the live list only.
+ *
+ * The manifest sits next to the installed extensions. DevGuard's own folder
+ * is not one of them in a debug window, so every installed extension's
+ * parent folder is checked.
+ */
+function readDisabledExtensions(all, enabled, editorRegistry) {
+    const dirs = new Set();
+    for (const ext of all) {
+        if (!ext || (ext.packageJSON && ext.packageJSON.isBuiltin)) continue;
+        if (typeof ext.extensionPath === 'string' && ext.extensionPath) dirs.add(path.dirname(ext.extensionPath));
+    }
+    const enabledIds = enabled.map(ext => ext.id);
+    const rows = new Map();
+    for (const dir of dirs) {
+        let manifest;
+        try {
+            manifest = JSON.parse(fs.readFileSync(path.join(dir, 'extensions.json'), 'utf8'));
+        } catch (_error) {
+            continue;
+        }
+        let obsolete = {};
+        try {
+            const parsed = JSON.parse(fs.readFileSync(path.join(dir, '.obsolete'), 'utf8'));
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obsolete = parsed;
+        } catch (_error) { /* no obsolete file, or it is unreadable */ }
+        const found = disabledExtensionRows(manifest, enabledIds, {
+            editorRegistry,
+            obsolete,
+            exists: (folder) => {
+                try {
+                    return fs.existsSync(path.join(dir, folder, 'package.json'));
+                } catch (_error) {
+                    return false;
+                }
+            }
+        });
+        for (const row of found) {
+            const key = row.id.toLowerCase();
+            if (!rows.has(key)) rows.set(key, row);
+        }
+    }
+    return [...rows.values()];
+}
+
 function activate(context) {
     console.log('Extension Security Auditor is now active!');
 
     let monitorStarted = false;
+    const development = vscode.ExtensionMode != null
+        && context.extensionMode === vscode.ExtensionMode.Development;
     const session = createSession({
         secrets: context.secrets,
         exchangeCode: (code, state) => telemetry.exchangeSignInCode(code, state),
@@ -203,7 +253,7 @@ function activate(context) {
             const hashed = new Map(
                 hashExtensions(all, provenance).map(row => [String(row.id).toLowerCase(), row])
             );
-            return all.filter(ext => isStillOnDisk(ext)).map(ext => {
+            const enabled = all.filter(ext => isStillOnDisk(ext)).map(ext => {
                 const id = String(ext.id || '').toLowerCase();
                 const meta = hashed.get(id);
                 const prov = provenance.get(id);
@@ -217,6 +267,7 @@ function activate(context) {
                     registry: fromGallery ? editorRegistry : null
                 };
             });
+            return enabled.concat(readDisabledExtensions(all, enabled, editorRegistry));
         }
     });
     activeTelemetry = telemetry;
@@ -264,6 +315,8 @@ function activate(context) {
     // Background monitor: jittered startup check + 5-minute poll loop + focus/change listeners.
     const monitor = createAdvisoryMonitor({
         vscodeApi: vscode,
+        // The startup jitter spreads installed editors across a minute. A debug window is one editor.
+        startupJitterMs: development ? 0 : undefined,
         runAudit: trigger => checkAndReportMaliciousExtensions(context, telemetry, outputChannel, trigger, history, audit, {
             onRefresh: () => pane?.refresh(),
             onOpenPane: () => pane?.show(),
@@ -469,6 +522,49 @@ function activate(context) {
             () => monitor.executeCycle('manual')
         );
     };
+    const reportSignIn = result => {
+        if (!result || result.status === 'abandoned') return;
+        if (result.status === 'invalid') {
+            void vscode.window.showErrorMessage(SIGN_IN_ERRORS[result.reason]
+                || 'DevGuard: sign-in callback could not be verified. Please try signing in again.');
+            return;
+        }
+        if (result.status === 'refused') {
+            void vscode.window.showErrorMessage(SIGN_IN_ERRORS.refused);
+            return;
+        }
+        if (result.status === 'not_saved') {
+            void vscode.window.showErrorMessage(result.previous
+                ? 'DevGuard could not save the new pkgscan.dev session. Still signed in with the previous one.'
+                : 'DevGuard could not save the pkgscan.dev session. You are not signed in.');
+            return;
+        }
+        vscode.window.setStatusBarMessage(
+            result.previousRevoked
+                ? 'DevGuard: signed in to pkgscan.dev'
+                : 'DevGuard: signed in to pkgscan.dev. The previous session could not be revoked.',
+            result.previousRevoked ? 3000 : 4000
+        );
+        telemetry.record('manual_scan_triggered', { from: 'signin' });
+        void telemetry.flush();
+    };
+
+    // A newer Sign in, or disposing the extension, drops the previous wait.
+    let signInPoll = 0;
+    const waitForDebugSignIn = async (state, pollId) => {
+        const deadline = Date.now() + 15 * 60 * 1000;
+        while (pollId === signInPoll && Date.now() < deadline) {
+            const claimed = await telemetry.claimSignIn(state);
+            if (pollId !== signInPoll) return;
+            if (typeof claimed === 'string') {
+                reportSignIn(await session.completeWithSessionKey(claimed));
+                return;
+            }
+            if (claimed === false) return;
+            await new Promise(resolve => setTimeout(resolve, 1000));
+        }
+    };
+
     const startBrowserSignIn = async () => {
         let state;
         try {
@@ -477,9 +573,21 @@ function activate(context) {
             void vscode.window.showErrorMessage('DevGuard could not start the pkgscan.dev sign-in: secret storage is unavailable.');
             return;
         }
-        const redirectUri = `${vscode.env.uriScheme}://${context.extension.id}/auth`;
-        const url = buildSignInUrl(process.env.DEV_GUARD_TELEMETRY_URL, redirectUri, state);
+        // The editor protocol handler gives extension links to a normal window.
+        // A debug window never receives that callback, so it waits for the key.
+        const callback = await vscode.env.asExternalUri(
+            vscode.Uri.parse(`${vscode.env.uriScheme}://${context.extension.id}/auth`)
+        );
+        const url = buildSignInUrl(
+            process.env.DEV_GUARD_TELEMETRY_URL,
+            callback.toString(),
+            state,
+            development ? 'poll' : undefined
+        );
         await vscode.env.openExternal(vscode.Uri.parse(url));
+        if (!development) return;
+        const pollId = ++signInPoll;
+        await waitForDebugSignIn(state, pollId);
     };
 
     const signOutSession = async () => {
@@ -499,31 +607,7 @@ function activate(context) {
     const uriHandler = vscode.window.registerUriHandler({
         handleUri: async uri => {
             if (uri.path !== '/auth') return;
-            const result = await session.completeSignIn(uri.query);
-            if (result.status === 'abandoned') return;
-            if (result.status === 'invalid') {
-                void vscode.window.showErrorMessage(SIGN_IN_ERRORS[result.reason]
-                    || 'DevGuard: sign-in callback could not be verified. Please try signing in again.');
-                return;
-            }
-            if (result.status === 'refused') {
-                void vscode.window.showErrorMessage(SIGN_IN_ERRORS.refused);
-                return;
-            }
-            if (result.status === 'not_saved') {
-                void vscode.window.showErrorMessage(result.previous
-                    ? 'DevGuard could not save the new pkgscan.dev session. Still signed in with the previous one.'
-                    : 'DevGuard could not save the pkgscan.dev session. You are not signed in.');
-                return;
-            }
-            vscode.window.setStatusBarMessage(
-                result.previousRevoked
-                    ? 'DevGuard: signed in to pkgscan.dev'
-                    : 'DevGuard: signed in to pkgscan.dev. The previous session could not be revoked.',
-                result.previousRevoked ? 3000 : 4000
-            );
-            telemetry.record('manual_scan_triggered', { from: 'signin' });
-            void telemetry.flush();
+            reportSignIn(await session.completeSignIn(uri.query));
         }
     });
 
@@ -564,7 +648,13 @@ function activate(context) {
         secretsWatcher,
         ...commandDisposables
     );
-    context.subscriptions.push({ dispose: () => { telemetry.dispose(); settledInstallSync.dispose(); } });
+    context.subscriptions.push({
+        dispose: () => {
+            signInPoll++;
+            telemetry.dispose();
+            settledInstallSync.dispose();
+        }
+    });
 }
 
 const reportedFileAuditKeys = new Set();

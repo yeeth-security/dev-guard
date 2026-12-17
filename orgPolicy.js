@@ -31,12 +31,16 @@ function sessionExchangeEndpoint(telemetryEndpoint) {
     return telemetryRoute(telemetryEndpoint, 'session/exchange');
 }
 
+function sessionClaimEndpoint(telemetryEndpoint) {
+    return telemetryRoute(telemetryEndpoint, 'session/claim');
+}
+
 /**
  * Builds the external browser sign-in URL on the pkgscan origin, passing
  * the editor callback URI (`<scheme>://<publisher>.<name>/auth`) and a
  * random CSRF `state` token.
  */
-function buildSignInUrl(telemetryEndpoint, redirectUri, state) {
+function buildSignInUrl(telemetryEndpoint, redirectUri, state, handoff) {
     let origin = 'https://www.pkgscan.dev';
     try {
         origin = new URL(String(telemetryEndpoint || DEFAULT_ENDPOINT)).origin;
@@ -44,6 +48,7 @@ function buildSignInUrl(telemetryEndpoint, redirectUri, state) {
     const url = new URL('/auth/dev-guard', origin);
     if (redirectUri) url.searchParams.set('redirect_uri', String(redirectUri));
     if (state) url.searchParams.set('state', String(state));
+    if (handoff === 'poll') url.searchParams.set('handoff', 'poll');
     return url.toString();
 }
 
@@ -90,8 +95,9 @@ function installedExtensionPayload(extensions) {
         if (!EXTENSION_ID.test(id)) continue;
         const version = String((ext.packageJSON && ext.packageJSON.version) || ext.version || 'latest').slice(0, 32);
         if (!EXTENSION_VERSION.test(version)) continue;
-        // The editor only lists enabled extensions, so every row is enabled.
-        const row = { id, version, enabled: true };
+        // `vscode.extensions.all` only contains extensions the editor has turned on.
+        // A caller can pass `enabled: false` for one that is still installed and disabled.
+        const row = { id, version, enabled: ext.enabled === false ? false : true };
         const installedAt = typeof ext.installedAt === 'string' ? ext.installedAt : null;
         if (installedAt && Number.isFinite(Date.parse(installedAt))) row.installedAt = new Date(installedAt).toISOString();
         const sha = typeof ext.sha256 === 'string' ? ext.sha256.trim().toLowerCase() : '';
@@ -105,6 +111,70 @@ function installedExtensionPayload(extensions) {
         out.push(row);
     }
     return out;
+}
+
+/**
+ * Installed extensions that are turned off.
+ *
+ * `extensions.json` lists everything still installed. The editor's live list
+ * omits the ones that are disabled, so an id in the manifest and not in that
+ * list is disabled. An obsolete or missing folder is an uninstall leftover
+ * and is left out; the dashboard then records it as uninstalled.
+ *
+ * @param {unknown} manifest Parsed `extensions.json` array.
+ * @param {Iterable<string>} enabledIds Ids from the editor's live list.
+ * @param {{ editorRegistry?: string, obsolete?: Record<string, unknown>, exists?: (folder: string) => boolean }} [options]
+ */
+function disabledExtensionRows(manifest, enabledIds, options = {}) {
+    const enabled = new Set();
+    for (const id of enabledIds || []) {
+        const key = String(id || '').trim().toLowerCase();
+        if (key) enabled.add(key);
+    }
+    const obsolete = options.obsolete && typeof options.obsolete === 'object' ? options.obsolete : {};
+    const exists = typeof options.exists === 'function' ? options.exists : () => true;
+    const editorRegistry = typeof options.editorRegistry === 'string'
+        ? options.editorRegistry.trim().toLowerCase()
+        : '';
+    /** @type {Map<string, { row: object, installedAt: number }>} */
+    const chosen = new Map();
+    if (!Array.isArray(manifest)) return [];
+    for (const item of manifest) {
+        if (!item || (item.metadata && item.metadata.isBuiltin)) continue;
+        const id = item.identifier && typeof item.identifier.id === 'string'
+            ? item.identifier.id.trim()
+            : '';
+        if (!EXTENSION_ID.test(id)) continue;
+        const key = id.toLowerCase();
+        if (enabled.has(key)) continue;
+        const folder = typeof item.relativeLocation === 'string' ? item.relativeLocation : '';
+        if (!folder || folder.includes('..') || folder.includes('/') || folder.includes('\\')) continue;
+        if (obsolete[folder]) continue;
+        if (!exists(folder)) continue;
+        const version = String(item.version || 'latest').slice(0, 32);
+        if (!EXTENSION_VERSION.test(version)) continue;
+        const installedAt = item.metadata && typeof item.metadata.installedTimestamp === 'number'
+            && Number.isFinite(item.metadata.installedTimestamp)
+            ? item.metadata.installedTimestamp
+            : 0;
+        const previous = chosen.get(key);
+        if (previous && previous.installedAt > installedAt) continue;
+        const source = item.metadata && typeof item.metadata.source === 'string'
+            ? item.metadata.source.trim().toLowerCase()
+            : '';
+        const row = {
+            id,
+            packageJSON: { version },
+            enabled: false
+        };
+        if (installedAt > 0) row.installedAt = new Date(installedAt).toISOString();
+        if (source === 'gallery' || source === 'vsix' || source === 'resource' || source === 'file' || source === 'git') {
+            row.source = source;
+        }
+        if (row.source === 'gallery' && POLICY_REGISTRIES.has(editorRegistry)) row.registry = editorRegistry;
+        chosen.set(key, { row, installedAt });
+    }
+    return [...chosen.values()].map((entry) => entry.row);
 }
 
 const ADVISORY_ID_MAX_LENGTH = 128;
@@ -228,10 +298,12 @@ module.exports = {
     policyEndpoint,
     signOutEndpoint,
     sessionExchangeEndpoint,
+    sessionClaimEndpoint,
     installationFingerprint,
     buildSignInUrl,
     parseAuthCallbackQuery,
     installedExtensionPayload,
+    disabledExtensionRows,
     parseExtensionPolicy,
     workspaceOverridesAdvisory,
     policyRemovals

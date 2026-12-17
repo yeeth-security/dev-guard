@@ -10,7 +10,8 @@ const {
     parseAuthCallbackQuery,
     parseExtensionPolicy,
     policyRemovals,
-    installedExtensionPayload
+    installedExtensionPayload,
+    disabledExtensionRows
 } = require('../orgPolicy');
 const { createSession, PENDING_SIGN_IN_KEY, PENDING_SIGN_IN_TTL_MS } = require('../session');
 const { createHistoryStore } = require('../history');
@@ -238,6 +239,76 @@ test('installed payload keeps id, version, enablement, install date, hash, and s
         },
         { id: 'gone.ext', version: '1.0.0', enabled: true },
         { id: 'local.vsix', version: '1.0.0', enabled: true, source: 'vsix' }
+    ]);
+});
+
+test('a disabled install stays disabled in the payload and an uninstalled leftover is omitted', () => {
+    const manifest = [
+        {
+            identifier: { id: 'ms-python.python' },
+            version: '2024.1.0',
+            relativeLocation: 'ms-python.python-2024.1.0',
+            metadata: { source: 'gallery', installedTimestamp: Date.parse('2026-01-02T00:00:00.000Z') }
+        },
+        {
+            identifier: { id: 'off.ext' },
+            version: '1.2.0',
+            relativeLocation: 'off.ext-1.2.0',
+            metadata: { source: 'vsix', installedTimestamp: Date.parse('2026-02-01T00:00:00.000Z') }
+        },
+        {
+            identifier: { id: 'quiet.ext' },
+            version: '3.0.0',
+            relativeLocation: 'quiet.ext-3.0.0',
+            metadata: { source: 'gallery', installedTimestamp: Date.parse('2026-03-01T00:00:00.000Z') }
+        },
+        {
+            identifier: { id: 'missing.ext' },
+            version: '1.0.0',
+            relativeLocation: 'missing.ext-1.0.0',
+            metadata: { source: 'file' }
+        },
+        {
+            identifier: { id: 'builtin.ext' },
+            version: '1.0.0',
+            relativeLocation: 'builtin.ext-1.0.0',
+            metadata: { isBuiltin: true, source: 'gallery' }
+        },
+        {
+            identifier: { id: 'gone.ext' },
+            version: '1.0.0',
+            relativeLocation: 'gone.ext-1.0.0',
+            metadata: { source: 'gallery' }
+        },
+        {
+            identifier: { id: 'old.ext' },
+            version: '9.0.0',
+            relativeLocation: '../secret',
+            metadata: { source: 'vsix' }
+        }
+    ];
+    const present = new Set(['off.ext-1.2.0', 'quiet.ext-3.0.0', 'ms-python.python-2024.1.0']);
+    const rows = disabledExtensionRows(manifest, ['MS-Python.Python'], {
+        editorRegistry: 'cursor-marketplace',
+        obsolete: { 'gone.ext-1.0.0': true },
+        exists: (folder) => present.has(folder)
+    });
+    assert.deepEqual(installedExtensionPayload(rows), [
+        {
+            id: 'off.ext',
+            version: '1.2.0',
+            enabled: false,
+            installedAt: '2026-02-01T00:00:00.000Z',
+            source: 'vsix'
+        },
+        {
+            id: 'quiet.ext',
+            version: '3.0.0',
+            enabled: false,
+            installedAt: '2026-03-01T00:00:00.000Z',
+            source: 'gallery',
+            registry: 'cursor-marketplace'
+        }
     ]);
 });
 
@@ -969,7 +1040,7 @@ function fakeSecrets(initial, get) {
  * scanner, advisory feed, and monitor are stubbed; the monitor stub records
  * start() and executeCycle() and exposes the real audit cycle as runAudit.
  */
-function activateExtension({ secrets, fetchImpl }) {
+function activateExtension({ secrets, fetchImpl, extensionMode }) {
     const fs = require('fs');
     const os = require('os');
     const path = require('path');
@@ -982,6 +1053,7 @@ function activateExtension({ secrets, fetchImpl }) {
     let uriHandler = null;
     const fakeVscode = {
         version: '1.100.0',
+        ExtensionMode: { Development: 2 },
         UIKind: { Desktop: 1, Web: 2 },
         extensions: { all: [], onDidChange: () => disposable },
         workspace: {
@@ -1002,7 +1074,8 @@ function activateExtension({ secrets, fetchImpl }) {
             uriScheme: 'test',
             isTelemetryEnabled: false,
             machineId: 'machine-a',
-            openExternal: async uri => { opened.push(String(uri)); return true; }
+            openExternal: async uri => { opened.push(String(uri)); return true; },
+            asExternalUri: async uri => ({ toString: () => `${uri}?windowId=2` })
         },
         commands: {
             registerCommand: (id, handler) => { commands.set(id, handler); return disposable; },
@@ -1050,6 +1123,7 @@ function activateExtension({ secrets, fetchImpl }) {
     const context = {
         subscriptions: [],
         extension: { id: 'yeeth.dev-guard', packageJSON: { version: '0.1.4' } },
+        extensionMode,
         extensionPath: tmpDir,
         globalState: {
             get: key => globalStore.get(key),
@@ -1070,6 +1144,7 @@ function activateExtension({ secrets, fetchImpl }) {
     return {
         errors,
         monitor,
+        opened,
         signIn: async () => {
             commands.get('devGuard.signIn')();
             await settle();
@@ -1125,6 +1200,35 @@ test('sign-in code exchange posts code and state, and returns only a valid sessi
     }
 });
 
+test('a debug window claims the session key instead of opening the callback', async () => {
+    const requests = [];
+    const secrets = fakeSecrets();
+    const ext = activateExtension({
+        secrets,
+        extensionMode: 2,
+        fetchImpl: async (url, init) => {
+            requests.push({ url, init });
+            if (/\/session\/claim$/.test(url)) {
+                return { ok: true, status: 200, json: async () => ({ sessionKey: NEW_KEY }) };
+            }
+            return { ok: true, status: 200, json: async () => ({}) };
+        }
+    });
+    try {
+        await settle();
+        const state = await ext.signIn();
+        const page = new URL(ext.opened.at(-1));
+        assert.equal(page.searchParams.get('handoff'), 'poll');
+        for (let i = 0; i < 40 && secrets.values.get(SESSION_SECRET_KEY) !== NEW_KEY; i++) await settle();
+        assert.equal(secrets.values.get(SESSION_SECRET_KEY), NEW_KEY);
+        const claim = requests.find(request => /\/session\/claim$/.test(request.url));
+        assert.deepEqual(JSON.parse(claim.init.body), { state });
+        assert.equal(ext.errors.length, 0);
+    } finally {
+        ext.dispose();
+    }
+});
+
 test('a sign-in callback trades its one-time code for the session key and stores it', async () => {
     const requests = [];
     const secrets = fakeSecrets();
@@ -1138,6 +1242,8 @@ test('a sign-in callback trades its one-time code for the session key and stores
     try {
         await settle();
         const state = await ext.signIn();
+        const redirect = new URL(ext.opened.at(-1)).searchParams.get('redirect_uri');
+        assert.match(redirect, /[?&]windowId=2(?:&|$)/);
         await ext.callback(`code=${SIGN_IN_CODE}&state=${state}`);
         assert.equal(requests.length, 2);
         assert.match(requests[0].url, /\/session\/exchange$/);

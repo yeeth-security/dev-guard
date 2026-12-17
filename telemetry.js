@@ -48,6 +48,7 @@ const {
     policyEndpoint,
     signOutEndpoint,
     sessionExchangeEndpoint,
+    sessionClaimEndpoint,
     installedExtensionPayload,
     installationFingerprint,
     parseExtensionPolicy
@@ -555,7 +556,28 @@ function createTelemetry(context, options = {}) {
         }
     }
 
-    return { isEnabled, record, recordState, recordOnce, flush, pullExtensionPolicy, hasSessionKey, signOut, exchangeSignInCode, showNoticeOnce, dispose };
+    /**
+     * Claims the session key for a sign-in the browser finished without a
+     * callback. Null means it is not ready yet. False means pkgscan refused.
+     */
+    async function claimSignIn(state) {
+        try {
+            const response = await request(sessionClaimEndpoint(endpoint), {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ state })
+            });
+            if (response.status === 404) return null;
+            if (!response.ok) return false;
+            const body = await response.json();
+            const sessionKey = body && typeof body.sessionKey === 'string' ? body.sessionKey : '';
+            return SESSION_KEY.test(sessionKey) ? sessionKey : false;
+        } catch (_error) {
+            return null;
+        }
+    }
+
+    return { isEnabled, record, recordState, recordOnce, flush, pullExtensionPolicy, hasSessionKey, signOut, exchangeSignInCode, claimSignIn, showNoticeOnce, dispose };
 }
 
 module.exports = { createTelemetry, bucketCount, bucketDuration, sanitizeProps, stateFingerprint };

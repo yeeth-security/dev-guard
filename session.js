@@ -116,6 +116,22 @@ function createSession({ secrets, exchangeCode, revoke, onDidChange, now = Date.
         const parsed = parseAuthCallbackQuery(query, state);
         if (!parsed.ok) return { status: 'invalid', reason: parsed.reason };
         const issued = await exchangeCode(parsed.code, state);
+        return commitIssuedKey(issued, state, signOutsBefore, generationBefore);
+    }
+
+    /**
+     * Finishes a sign-in whose key was claimed directly. A debug window uses
+     * this because the editor protocol will not deliver the callback there.
+     */
+    async function completeWithSessionKey(sessionKey) {
+        const signOutsBefore = signOutRequests;
+        const generationBefore = await readSignOutGeneration();
+        const state = await readPendingState();
+        if (!state) return { status: 'invalid', reason: 'not_pending' };
+        return commitIssuedKey(validKey(sessionKey), state, signOutsBefore, generationBefore);
+    }
+
+    async function commitIssuedKey(issued, state, signOutsBefore, generationBefore) {
         const signedOut = async () => signOutRequests !== signOutsBefore
             || await readSignOutGeneration() !== generationBefore;
         // Another completion may have stored this same key and cleared the pending
@@ -219,6 +235,7 @@ function createSession({ secrets, exchangeCode, revoke, onDidChange, now = Date.
         }),
         beginSignIn,
         completeSignIn,
+        completeWithSessionKey,
         signOut,
         rejected
     };
