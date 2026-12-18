@@ -349,18 +349,20 @@ function renderAllowedExtensions(allowlist = []) {
 }
 
 /**
- * Allowed files. Each row is the stored label: `name (hash)`.
- * A bare hash from an older setting is shown as the hash alone.
+ * Allowed files. The hash identifies the file. The original name, when one
+ * was saved, sits beside it in parentheses.
  */
 function renderAllowedFiles(records = []) {
     const rows = (Array.isArray(records) ? records : [...records]).filter(record => record && record.hash);
     if (rows.length === 0) return '<p class="empty">No files allowlisted.</p>';
     return rows.map(record => {
         const hash = String(record.hash).toLowerCase();
-        const label = record.label || (record.name ? `${record.name} (${hash})` : hash);
+        const name = String(record.name || '').trim();
+        const label = record.label || (name ? `${name} (${hash})` : hash);
+        const nameHtml = name ? ` <span class="item__file">(${esc(name)})</span>` : '';
         return `
       <div class="item" data-row>
-        <div class="item__id">${esc(label)}</div>
+        <div class="item__id">${esc(hash)}${nameHtml}</div>
         <div class="item__actions">
           <button type="button" class="link" data-unallow-file="${esc(hash)}" data-unallow-label="${esc(label)}" title="Flag this file again">Revoke</button>
         </div>

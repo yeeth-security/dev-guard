@@ -232,7 +232,8 @@ test('renderParts keys every fragment by a DOM id present in the full page', () 
     assert.equal(parts['count-allowed-extensions'], '1');
     assert.equal(parts['count-allowed-files'], '1');
     assert.ok(parts['allowed-extensions'].includes('ok.ext'), 'allowlisted extension is listed');
-    assert.ok(parts['allowed-files'].includes(fileLabel), 'allowed file is name (hash)');
+    assert.ok(parts['allowed-files'].includes(fileHash), 'allowed file shows the hash');
+    assert.ok(parts['allowed-files'].includes('<span class="item__file">(.vscode/env-setup.js)</span>'), 'original file name is in parentheses beside the hash');
     assert.ok(!parts['allowed-extensions'].includes(fileHash), 'file hash stays out of the extensions dropdown');
     assert.ok(parts['allowed-extensions'].includes(`data-unallow="ok.ext"`));
     assert.ok(parts['allowed-files'].includes(`data-unallow-file="${fileHash}"`));
