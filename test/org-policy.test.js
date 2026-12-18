@@ -813,7 +813,8 @@ test('audit cycle uninstalls workspace-denied extension and skips an advisory th
         assert.equal(heartbeats.length, 0);
 
         // A signed-in startup posts the list even when today's heartbeat already ran.
-        // A signed-in poll stays on the heartbeat.
+        // A signed-in poll posts audit_completed every time so the workspace
+        // latest scan moves. poll_completed stays on the daily heartbeat.
         heartbeats.length = 0;
         events.length = 0;
         await h.scan('startup', signedInChange);
@@ -822,8 +823,9 @@ test('audit cycle uninstalls workspace-denied extension and skips an advisory th
         heartbeats.length = 0;
         events.length = 0;
         await h.scan('poll', signedInChange);
-        assert.equal(events.some(e => e.name === 'audit_completed'), false);
-        assert.ok(heartbeats.includes('audit_completed'));
+        assert.ok(events.some(e => e.name === 'audit_completed'));
+        assert.equal(heartbeats.includes('audit_completed'), false);
+        assert.ok(heartbeats.includes('poll_completed'));
 
         // A deny-list extension that also matches an advisory is uninstalled once.
         h.state.removalMode = 'auto';
@@ -1248,11 +1250,14 @@ test('a sign-in callback trades its one-time code for the session key and stores
         assert.equal(requests.length, 2);
         assert.match(requests[0].url, /\/session\/exchange$/);
         assert.deepEqual(JSON.parse(requests[0].init.body), { code: SIGN_IN_CODE, state });
-        // Editor telemetry is off. The signed-in workspace sync still posts the session and inventory.
+        // Editor telemetry is off. The signed-in workspace sync still posts the
+        // session, the inventory, and the scan the sign-in starts.
         const sync = JSON.parse(requests[1].init.body);
         assert.equal(requests[1].init.method, 'POST');
         assert.equal(sync.sessionKey, NEW_KEY);
-        assert.deepEqual(sync.events, []);
+        assert.equal(sync.events.length, 1);
+        assert.equal(sync.events[0].name, 'manual_scan_triggered');
+        assert.equal(sync.events[0].props.from, 'signin');
         assert.ok(Array.isArray(sync.extensions));
         assert.equal(secrets.values.get(SESSION_SECRET_KEY), NEW_KEY);
         assert.deepEqual(ext.errors, []);
@@ -1496,20 +1501,27 @@ test('with telemetry off, a signed-in window posts its inventory only when an ev
     await telemetry.flush();
     assert.equal(posts.length, 0);
 
-    // An event sends one post with no events, carrying the session and inventory.
-    telemetry.record('audit_completed', { trigger: 'manual' });
+    // A usage event sends one post with no events, carrying the session and inventory.
+    telemetry.record('report_viewed', {});
     await telemetry.flush();
     assert.equal(posts.length, 1);
     assert.deepEqual(posts[0].events, []);
     assert.equal(posts[0].sessionKey, NEW_KEY);
     assert.deepEqual(posts[0].extensions, [{ id: 'good.ext', version: '1.0.0', enabled: true }]);
 
+    // A scan still reports audit_completed when usage telemetry is off.
+    telemetry.record('audit_completed', { trigger: 'poll' });
+    await telemetry.flush();
+    assert.equal(posts.length, 2);
+    assert.equal(posts[1].events.length, 1);
+    assert.equal(posts[1].events[0].name, 'audit_completed');
+
     // The daily clean-poll heartbeat posts once a day, not on every poll.
     telemetry.recordOnce('clean_audit:poll', 'audit_completed', {});
     await telemetry.flush();
     telemetry.recordOnce('clean_audit:poll', 'audit_completed', {});
     await telemetry.flush();
-    assert.equal(posts.length, 2);
+    assert.equal(posts.length, 3);
     telemetry.dispose();
 });
 

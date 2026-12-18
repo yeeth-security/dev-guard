@@ -18,9 +18,11 @@
  *   backoff. That payload is sent even when
  *   usage telemetry is off, until the user signs out: the allow/deny list
  *   cannot be applied without it. With telemetry off, a signed-in window posts
- *   it, with no events, only when an event would have been sent. That post
- *   still names the random install id, DevGuard, editor, and OS versions,
- *   which pkgscan requires and shows on the workspace seat. The last
+ *   it only when an event would have been sent, and that post still includes
+ *   audit_completed and manual_scan_triggered so the workspace scan time stays
+ *   current. Other events are left out. The post still names the random
+ *   install id, DevGuard, editor, and OS versions, which pkgscan requires and
+ *   shows on the workspace seat. The last
  *   policy for that session key is cached under a hash of the session key so a
  *   failed refresh can reuse it. Signing out drops the cache; the key itself is
  *   never stored.
@@ -38,6 +40,10 @@
  */
 
 const vscode = require('vscode');
+
+// Workspace facts, not usage telemetry. A signed-in window sends these even
+// when usage telemetry is off, so the site's latest scan stays current.
+const WORKSPACE_EVENT_NAMES = new Set(['audit_completed', 'manual_scan_triggered']);
 const crypto = require('crypto');
 const os = require('os');
 const {
@@ -231,12 +237,13 @@ function createTelemetry(context, options = {}) {
     }
 
     /**
-     * Queues a usage event. With telemetry off the event is dropped, but a
-     * signed-in window still schedules its inventory post. Returns true when
-     * a post was scheduled either way.
+     * Queues a usage event. With telemetry off the event is dropped, except a
+     * signed-in scan event, which the workspace still needs. A signed-in
+     * window still schedules its inventory post. Returns true when a post was
+     * scheduled either way.
      */
     function record(name, props) {
-        if (!isEnabled()) return requestWorkspaceSync();
+        if (!isEnabled() && !(hasSessionKey() && WORKSPACE_EVENT_NAMES.has(name))) return requestWorkspaceSync();
         if (queue.length >= MAX_QUEUE) return false;
         queue.push({ name, props: sanitizeProps(props), ts: nowFn() });
         scheduleAutoFlush();
@@ -377,7 +384,11 @@ function createTelemetry(context, options = {}) {
 
     function flush() {
         if (disposed) return Promise.resolve();
-        if (!isEnabled()) queue.length = 0;
+        if (!isEnabled()) {
+            for (let i = queue.length - 1; i >= 0; i--) {
+                if (!hasSessionKey() || !WORKSPACE_EVENT_NAMES.has(queue[i].name)) queue.splice(i, 1);
+            }
+        }
         // A flush already in flight drains events queued while it waits.
         // Clearing the timer here would strand that batch until the next poll.
         if (flushPromise) return flushPromise;
@@ -387,7 +398,8 @@ function createTelemetry(context, options = {}) {
         flushPromise = (async () => {
             do {
                 workspaceSyncDue = false;
-                const events = isEnabled() ? queue.splice(0, MAX_QUEUE) : [];
+                const events = queue.splice(0, MAX_QUEUE).filter((event) =>
+                    isEnabled() || (hasSessionKey() && WORKSPACE_EVENT_NAMES.has(event.name)));
                 if (events.length === 0 && !hasSessionKey()) continue;
                 const accepted = await postBatch(events);
                 if (accepted) failedFlushes = 0;
@@ -398,12 +410,12 @@ function createTelemetry(context, options = {}) {
                 if (events.length > 0) queue.unshift(...events);
                 workspaceSyncDue = true;
                 break;
-            } while (!disposed && queue.length > 0 && isEnabled());
+            } while (!disposed && queue.length > 0 && (isEnabled() || hasSessionKey()));
         })().finally(() => {
             flushPromise = null;
             if (disposed) return;
             if (workspaceSyncDue) scheduleRetry();
-            else if (queue.length > 0 && isEnabled()) scheduleAutoFlush();
+            else if (queue.length > 0 && (isEnabled() || hasSessionKey())) scheduleAutoFlush();
         });
         return flushPromise;
     }

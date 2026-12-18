@@ -1287,24 +1287,25 @@ async function checkAndReportMaliciousExtensions(context, telemetry, outputChann
         const auditProps = { trigger, duration, installed: installedBucket, findings: found.length, source: classifySource(source), stale: Boolean(stale) };
         const pollProps = { trigger, duration, findings: found.length, mode: removalMode, stale: Boolean(stale) };
 
-        // Avoid blasting identical clean poll events every 5 minutes (288x/day per open window).
-        // Always record immediately when findings exist, when the feed is stale, or on manual/install checks;
-        // for clean background polls, record at most once per 24h heartbeat.
-        // A signed-in startup or extension-list change records now. The post carries
-        // the installed list, including extensions added while the editor was closed.
-        // A signed-in poll stays on the daily heartbeat: an install while this
-        // editor is open arrives as `change`. Signed-out startups and changes
-        // stay on the heartbeat too.
+        // The workspace "latest scan" is the newest audit_completed. A signed-in
+        // scan always posts it, including a clean poll. poll_completed stays on
+        // the daily heartbeat so a 5-minute poll does not repeat that aggregate.
+        // Signed out, both stay on the heartbeat.
         const signedIn = typeof telemetry?.hasSessionKey === 'function' && telemetry.hasSessionKey();
-        const inventoryNow = signedIn && (trigger === 'change' || trigger === 'startup');
-        if (found.length > 0 || stale || trigger === 'manual' || trigger === 'install' || inventoryNow || trigger === 'unallow') {
+        const notable = found.length > 0 || stale || trigger === 'manual' || trigger === 'install' || trigger === 'unallow'
+            || (signedIn && (trigger === 'change' || trigger === 'startup'));
+        if (signedIn || notable) {
             telemetry?.record('audit_completed', auditProps);
-            telemetry?.record('poll_completed', pollProps);
         } else if (typeof telemetry?.recordOnce === 'function') {
             telemetry.recordOnce(`clean_audit:${trigger === 'startup' ? 'startup' : 'poll'}`, 'audit_completed', auditProps);
-            telemetry.recordOnce(`clean_poll:${trigger === 'startup' ? 'startup' : 'poll'}`, 'poll_completed', pollProps);
         } else {
             telemetry?.record('audit_completed', auditProps);
+        }
+        if (notable) {
+            telemetry?.record('poll_completed', pollProps);
+        } else if (typeof telemetry?.recordOnce === 'function') {
+            telemetry.recordOnce(`clean_poll:${trigger === 'startup' ? 'startup' : 'poll'}`, 'poll_completed', pollProps);
+        } else {
             telemetry?.record('poll_completed', pollProps);
         }
 
