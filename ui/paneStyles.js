@@ -189,6 +189,7 @@ const PANE_CSS = `
   .sev { font-family: var(--mono); font-size: 10.5px; font-weight: 700; letter-spacing: 0.05em; padding: 1px 7px; border-radius: 6px; background: var(--muted); color: #fff; }
   .sev--critical, .sev--high { background: var(--red); } .sev--medium { background: var(--amber); color: rgba(0,0,0,.87); }
   .item__id { font-family: var(--mono); font-weight: 600; font-size: 12.5px; overflow-wrap: anywhere; margin-top: 6px; }
+  .item__file { color: var(--muted); font-weight: 400; }
   .item__title { font-weight: 600; margin-top: 2px; }
   .item__meta { margin-top: 2px; font-family: var(--mono); font-size: 11px; color: var(--muted); }
   .item__actions { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 8px; }

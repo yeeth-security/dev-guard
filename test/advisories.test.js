@@ -100,10 +100,13 @@ test('registry mapping per editor and provenance matching (gallery vs vsix, REMO
     ];
     const prov = loadExtensionProvenance(exts, {
         readFileSync: () => JSON.stringify([
-            { identifier: { id: 'pub.gallery-ext' }, metadata: { source: 'gallery', targetPlatform: 'universal' } },
+            { identifier: { id: 'pub.gallery-ext' }, metadata: { source: 'gallery', targetPlatform: 'universal', installedTimestamp: Date.parse('2026-01-02T00:00:00.000Z') } },
             { identifier: { id: 'pub.sideloaded-ext' }, metadata: { source: 'vsix', targetPlatform: 'win32-x64' } }
         ])
     });
+
+    assert.equal(prov.get('pub.gallery-ext').installedAt, '2026-01-02T00:00:00.000Z');
+    assert.equal(prov.get('pub.sideloaded-ext').installedAt, null);
 
     const cursorAdvisory = toAdvisoryEntry({
         id: 'cursor-marketplace:pub.gallery-ext@1.0.0:universal',

@@ -21,6 +21,9 @@ const fs = require('fs');
 const path = require('path');
 const { DEFAULT_HISTORY_LIMIT, clampHistoryLimit } = require('./history');
 
+/** Detail on a one-time "install at your own risk" approval. Not an allowlist entry. */
+const ONE_TIME_ALLOW_DETAIL = 'unscanned · installed at own risk';
+
 const AUDIT_KEY = 'devGuard.auditLog';
 const SNAPSHOT_KEY = 'devGuard.installedSnapshot';
 const AUDIT_FILE = 'audit-log.json';
@@ -137,7 +140,12 @@ function revokedExtensionIds(events, allowlist) {
     const allow = allowlist instanceof Set ? allowlist : new Set();
     const latest = new Map();
     const sorted = (Array.isArray(events) ? events : [])
-        .filter(event => event && (event.type === 'allowed' || event.type === 'unallowed' || event.type === 'blocked'))
+        .filter(event => event && (
+            event.type === 'unallowed'
+            || event.type === 'blocked'
+            // A one-time install approval is not an allowlist entry.
+            || (event.type === 'allowed' && event.detail !== ONE_TIME_ALLOW_DETAIL)
+        ))
         .sort((a, b) => (b.at || 0) - (a.at || 0));
     for (const event of sorted) {
         const id = String(event.id || '').toLowerCase();
@@ -240,6 +248,7 @@ async function scanAfterInstall(monitor, audit, added) {
 }
 
 module.exports = {
+    ONE_TIME_ALLOW_DETAIL,
     AUDIT_KEY, SNAPSHOT_KEY, MAX_AUDIT, EXTENSION_LIST_SETTLE_MS,
     snapshotOf, diffSnapshots, revokedExtensionIds, createAuditLog, createSettledInstalledSync, scanAfterInstall
 };

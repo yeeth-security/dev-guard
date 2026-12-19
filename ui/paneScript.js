@@ -117,6 +117,8 @@ const PANE_SCRIPT = `
     const d = el.dataset;
     if (el.id === 'scan') post('scan');
     else if (el.id === 'settings') post('settings');
+    else if (el.id === 'signIn') post('signIn');
+    else if (el.id === 'signOut') post('signOut');
     else if (el.id === 'reload' || d.reload) post('reload'); // finish unloading removed extensions or activate proxy
     else if (el.id === 'pkgscan') post('pkgscan');
     else if (d.url) post('openUrl', { url: d.url });

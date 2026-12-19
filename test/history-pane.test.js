@@ -190,6 +190,26 @@ test('renderPane custom marketplace shows the URL box and a host-mapping hint', 
     assert.ok(pending.includes('Enter your gallery URL to apply'));
 });
 
+test('one-time unscanned install is labeled Allowed once', () => {
+    const parts = renderParts({
+        status: {},
+        runs: [],
+        audit: [
+            { at: 3, type: 'allowed', id: 'ok.ext', version: '9.0.0', detail: 'unscanned · installed at own risk' },
+            { at: 2, type: 'allowed', id: 'ok.ext' },
+            { at: 1, type: 'allowed', id: 'redhat.java', version: '1.59.0', detail: 'unscanned · installed at own risk' }
+        ],
+        allowlist: ['ok.ext']
+    });
+    assert.match(parts.audit, /evt__type warn">Allowed</);
+    assert.match(parts.audit, /evt__type warn">Allowed once</);
+    assert.ok(parts.audit.includes('redhat.java@1.59.0 · unscanned · installed at own risk'));
+    assert.equal((parts.audit.match(/data-unallow=/g) || []).length, 1, 'only the allowlisted id can be revoked');
+    const onceAt = parts.audit.indexOf('Allowed once');
+    const onceRow = parts.audit.slice(onceAt, parts.audit.indexOf('<li', onceAt));
+    assert.equal(onceRow.includes('data-unallow'), false, 'a one-time approval is not revoked from the allowlist');
+});
+
 test('renderParts keys every fragment by a DOM id present in the full page', () => {
     const fileHash = 'c'.repeat(64);
     const fileLabel = `.vscode/env-setup.js (${fileHash})`;
@@ -212,7 +232,8 @@ test('renderParts keys every fragment by a DOM id present in the full page', () 
     assert.equal(parts['count-allowed-extensions'], '1');
     assert.equal(parts['count-allowed-files'], '1');
     assert.ok(parts['allowed-extensions'].includes('ok.ext'), 'allowlisted extension is listed');
-    assert.ok(parts['allowed-files'].includes(fileLabel), 'allowed file is name (hash)');
+    assert.ok(parts['allowed-files'].includes(fileHash), 'allowed file shows the hash');
+    assert.ok(parts['allowed-files'].includes('<span class="item__file">(.vscode/env-setup.js)</span>'), 'original file name is in parentheses beside the hash');
     assert.ok(!parts['allowed-extensions'].includes(fileHash), 'file hash stays out of the extensions dropdown');
     assert.ok(parts['allowed-extensions'].includes(`data-unallow="ok.ext"`));
     assert.ok(parts['allowed-files'].includes(`data-unallow-file="${fileHash}"`));

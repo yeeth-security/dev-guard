@@ -91,10 +91,11 @@
 
 ## Telemetry
 
-DevGuard sends pseudonymous usage stats to pkgscan.dev so we can tell whether it is working in the field. Turn it off with `devGuard.telemetry.enabled`, or by disabling your editor's telemetry.
+DevGuard sends pseudonymous usage stats to pkgscan.dev so we can tell whether it is working in the field. Turn those stats off with `devGuard.telemetry.enabled`, or by disabling your editor's telemetry. Signing in is separate: while you are signed in, the workspace sync below stays on, because allow and deny lists need it.
 
 * **Sent:** scan outcomes, which extensions were flagged or removed (ID, version, severity), buttons clicked, extension and editor versions, OS, and a random install ID.
-* **Never sent:** file paths, extension display names, advisory text, or machine identifiers.
+* **Never sent:** file paths, extension display names, or advisory text. No machine identifier is sent unless you sign in.
+* **When signed in to a pkgscan.dev workspace:** your session key, a SHA-256 hash of the editor's machine ID, your installed extensions (ID, version, install date, manifest hash, source, and for marketplace installs, which marketplace), and the random install ID with the DevGuard, editor, and OS versions. This is sent even when usage telemetry is off, until you sign out. With usage telemetry off, it carries no usage events. The workspace can then allow extensions and uninstall ones on its deny list, whatever `devGuard.removalMode` and `devGuard.allowlist` say. A malware advisory overrides a workspace allow until the workspace admin overrides that advisory. Sign out from the side pane to stop.
 
 ---
 

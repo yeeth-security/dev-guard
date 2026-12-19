@@ -362,8 +362,11 @@ function hasOpenNotice(kind) {
     return false;
 }
 
-function reloadNoticeMessage(names) {
+function reloadNoticeMessage(names, reason) {
     const who = names ? `: ${names}` : '';
+    if (reason === 'policy') {
+        return `DevGuard removed extension(s) on your workspace deny list${who}. Reload the window to finish.`;
+    }
     return `dev-guard removed malicious extension(s) flagged by pkgscan.dev${who}. Reload the window to unload them from memory. `
         + 'It will be removed again if reinstalled unless you add it to devGuard.allowlist.';
 }
@@ -373,10 +376,13 @@ function reloadNoticeMessage(names) {
  * not stack a second copy. Shown again when the previous one is gone and
  * the window still has not been reloaded.
  */
-function showReloadNotice(vscodeApi, telemetry, { names, reportUrl, extensionId, severity, from }) {
+function showReloadNotice(vscodeApi, telemetry, { names, reportUrl, extensionId, severity, from, reason }) {
     if (!vscodeApi || !vscodeApi.window || hasOpenNotice('reload')) return false;
-    const buttons = reportUrl ? ['Reload Window', GUIDE_BUTTON, 'View Report'] : ['Reload Window', GUIDE_BUTTON];
-    showActionNotice(vscodeApi, reloadNoticeMessage(names), buttons, sel => {
+    // A workspace deny is not an advisory. The cleanup guide's allowlist step would not keep it installed.
+    const buttons = reason === 'policy'
+        ? ['Reload Window']
+        : (reportUrl ? ['Reload Window', GUIDE_BUTTON, 'View Report'] : ['Reload Window', GUIDE_BUTTON]);
+    showActionNotice(vscodeApi, reloadNoticeMessage(names, reason), buttons, sel => {
         if (sel === 'Reload Window') {
             telemetry?.record('reload_clicked', { from });
             vscodeApi.commands.executeCommand('workbench.action.reloadWindow');
@@ -391,15 +397,22 @@ function showReloadNotice(vscodeApi, telemetry, { names, reportUrl, extensionId,
     return true;
 }
 
-/** Next auto scan, after the extension is already off the installed list. */
+/** Next scan, after the extension is already off the installed list. */
 function remindPendingReload(vscodeApi, telemetry, notice) {
     if (!notice) return false;
+    // The scan that uninstalled it already showed the deny-list warning.
+    // The next scan shows the reload notice, once that warning is gone.
+    if (notice.reason === 'policy' && notice.fresh) {
+        notice.fresh = false;
+        return false;
+    }
     return showReloadNotice(vscodeApi, telemetry, {
         names: notice.names,
-        reportUrl: notice.reportUrl || null,
+        reportUrl: notice.reason === 'policy' ? null : (notice.reportUrl || null),
         extensionId: notice.extensionId,
         severity: notice.severity,
-        from: 'auto_rescan'
+        from: notice.reason === 'policy' ? 'policy_rescan' : 'auto_rescan',
+        reason: notice.reason
     });
 }
 
