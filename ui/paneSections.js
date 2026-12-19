@@ -9,6 +9,7 @@
 
 const { esc, fmtTime, fmtDay, fmtClock, fmtNum, humanize, hashChip } = require('./paneFormat');
 const { openActionCount } = require('../hardening');
+const { ONE_TIME_ALLOW_DETAIL } = require('../audit');
 const { REMOVAL_GUIDE_URL } = require('../notifier');
 const { renderRunFound } = require('./paneThreats');
 
@@ -57,7 +58,7 @@ function runSummary(r) {
     if (r.removed > 0) parts.push(`<span class="ok">${fmtNum(r.removed)} removed</span>`);
     if (open > 0) parts.push(`<span class="bad">${fmtNum(open)} found</span>`);
     if (fileFindings > 0) parts.push(`<span class="bad">${fmtNum(fileFindings)} file threat${fileFindings === 1 ? '' : 's'}</span>`);
-    if (!r.findings && !fileFindings) parts.push('<span class="ok">clear</span>');
+    if (!r.findings && !fileFindings && !(r.removed > 0)) parts.push('<span class="ok">clear</span>');
     if (r.stale) parts.push('<span class="warn">stale feed</span>');
     return parts.join(' · ');
 }
@@ -155,7 +156,8 @@ const AUDIT_LABELS = {
     restored: ['Restored', 'warn'],
     terminated: ['Task killed', 'bad'],
     file_allowed: ['File allowed', 'warn'],
-    file_unallowed: ['File allow revoked', '']
+    file_unallowed: ['File allow revoked', ''],
+    policy_failed: ['Removal failed', 'bad']
 };
 
 const HC_ICONS = {
@@ -300,13 +302,14 @@ function renderAudit(events, allowlist, allowedFiles = [], quarantined = []) {
     const seenAllowedFiles = new Set();
     const seenQuarantined = new Set();
     return timeline(events, e => {
-        const [label, baseTone] = AUDIT_LABELS[e.type] || [esc(e.type), ''];
+        const [baseLabel, baseTone] = AUDIT_LABELS[e.type] || [esc(e.type), ''];
+        const label = e.type === 'allowed' && e.detail === ONE_TIME_ALLOW_DETAIL ? 'Allowed once' : baseLabel;
         const tone = e.type === 'scanned' && e.flagged ? 'bad' : baseTone;
         const subject = e.id ? `${esc(e.id)}${e.version ? `@${esc(e.version)}` : ''}` : (e.detail ? esc(e.detail) : '');
         // Threat type stays on the subject line. Restore / Revoke get the line under it.
         const detail = e.id && e.detail ? ` · ${esc(e.detail)}` : '';
         let action = '';
-        if (e.type === 'allowed' && allowed.has(e.id) && !seenAllowed.has(e.id)) {
+        if (e.type === 'allowed' && e.detail !== ONE_TIME_ALLOW_DETAIL && allowed.has(e.id) && !seenAllowed.has(e.id)) {
             seenAllowed.add(e.id);
             action = `<button type="button" class="link link--sm" data-unallow="${esc(e.id)}">Revoke</button>`;
         } else if (e.type === 'file_allowed') {
@@ -346,18 +349,20 @@ function renderAllowedExtensions(allowlist = []) {
 }
 
 /**
- * Allowed files. Each row is the stored label: `name (hash)`.
- * A bare hash from an older setting is shown as the hash alone.
+ * Allowed files. The hash identifies the file. The original name, when one
+ * was saved, sits beside it in parentheses.
  */
 function renderAllowedFiles(records = []) {
     const rows = (Array.isArray(records) ? records : [...records]).filter(record => record && record.hash);
     if (rows.length === 0) return '<p class="empty">No files allowlisted.</p>';
     return rows.map(record => {
         const hash = String(record.hash).toLowerCase();
-        const label = record.label || (record.name ? `${record.name} (${hash})` : hash);
+        const name = String(record.name || '').trim();
+        const label = record.label || (name ? `${name} (${hash})` : hash);
+        const nameHtml = name ? ` <span class="item__file">(${esc(name)})</span>` : '';
         return `
       <div class="item" data-row>
-        <div class="item__id">${esc(label)}</div>
+        <div class="item__id">${esc(hash)}${nameHtml}</div>
         <div class="item__actions">
           <button type="button" class="link" data-unallow-file="${esc(hash)}" data-unallow-label="${esc(label)}" title="Flag this file again">Revoke</button>
         </div>

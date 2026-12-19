@@ -2,6 +2,16 @@
 
 Notable changes to Dev-Guard, newest first. Dates are the Open VSX publish dates. 0.0.7 and 0.0.8 were never published. Their changes shipped in 0.1.0's predecessor, 0.0.9.
 
+## [0.1.4] - 2026-12-15
+
+### Added
+- Sign in to a pkgscan.dev workspace from the side pane or **Dev-Guard: Sign in to pkgscan.dev**. While signed in, DevGuard shares the installed extension list, a hashed machine ID, and the editor and OS versions with the workspace and applies its allow/deny list. That share stays on until you sign out, including when usage telemetry is off, because the allow and deny lists need it. A sign-in started in one window can finish in any window, and signing in or out applies to every window.
+- Extensions on the workspace deny list are uninstalled on every scan, whatever `devGuard.removalMode` and `devGuard.allowlist` say. A workspace allow entry wins over the deny list.
+- A malware advisory overrides a workspace allow until the workspace admin overrides that advisory. Each override names one advisory, so a new advisory for the same extension (for example a new malicious version) is flagged again.
+- A workspace allow or deny entry can name one marketplace. It then applies only to extensions installed from that marketplace, never to a sideloaded `.vsix`.
+- Signing out asks pkgscan.dev to revoke the session key, and says so when the server could not be reached.
+- A one-time "install at your own risk" approval reads **Allowed once** in the audit log.
+
 ## [0.1.3] - 2026-12-13
 
 ### Changed

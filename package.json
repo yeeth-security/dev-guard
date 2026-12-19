@@ -7,7 +7,7 @@
         "url": "https://github.com/yeeth-security/dev-guard/issues"
     },
     "homepage": "https://yeeth.xyz/",
-    "version": "0.1.3",
+    "version": "0.1.4",
     "publisher": "yeeth",
     "author": "v0ldemort5545-unsafe_call",
     "icon": "icons/icon128.png",
@@ -46,6 +46,14 @@
                 "title": "Dev-Guard: Toggle Local Marketplace Proxy"
             },
             {
+                "command": "devGuard.signIn",
+                "title": "Dev-Guard: Sign in to pkgscan.dev"
+            },
+            {
+                "command": "devGuard.signOut",
+                "title": "Dev-Guard: Sign out of pkgscan.dev"
+            },
+            {
                 "command": "extension-security-auditor.checkExtensions",
                 "title": "Extension Security Auditor: Check Installed Extensions"
             }
@@ -74,7 +82,7 @@
                 "devGuard.telemetry.enabled": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Send pseudonymous usage statistics to pkgscan.dev. When a malicious extension is found, its ID and installed version are included. No file paths are collected. Respects VS Code's global telemetry setting."
+                    "description": "Send pseudonymous usage statistics to pkgscan.dev. When a malicious extension is found, its ID and installed version are included. No file paths are collected. Respects VS Code's global telemetry setting. Signing in to a pkgscan.dev workspace also sends your installed extension list, a hashed machine ID, and your editor and OS versions, and keeps sending them until you sign out, because workspace allow and deny lists need them. Turning this setting off does not stop that."
                 },
                 "devGuard.removalMode": {
                     "type": "string",
@@ -89,7 +97,7 @@
                         "Show a warning notification only; never uninstall automatically."
                     ],
                     "default": "auto",
-                    "description": "How dev-guard responds when an installed extension matches a malicious advisory from the pkgscan.dev advisories feed."
+                    "description": "How dev-guard responds when an installed extension matches a malicious advisory from the pkgscan.dev advisories feed. Does not apply to a workspace deny list: while you are signed in to a pkgscan.dev workspace, extensions on its deny list are always uninstalled."
                 },
                 "devGuard.marketplace": {
                     "type": "string",
@@ -107,7 +115,7 @@
                         "type": "string"
                     },
                     "default": [],
-                    "description": "Extension IDs (publisher.name) that dev-guard must never flag or uninstall, even if they match a malicious advisory. In auto mode a flagged extension is removed again every time it is reinstalled until its ID is listed here."
+                    "description": "Extension IDs (publisher.name) that dev-guard must never flag or uninstall, even if they match a malicious advisory. In auto mode a flagged extension is removed again every time it is reinstalled until its ID is listed here. A workspace deny list overrides this setting while you are signed in to a pkgscan.dev workspace."
                 },
                 "devGuard.allowedFiles": {
                     "type": "array",

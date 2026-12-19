@@ -21,6 +21,7 @@ const {
 const { createMarketplaceProxy } = require('./server');
 const { createSelfUninstallDetector, runUninstallRestore } = require('./uninstall');
 const { readAllowlist, isAllowlisted, addToAllowlist } = require('../allowlist');
+const { ONE_TIME_ALLOW_DETAIL } = require('../audit');
 const { openInEditor } = require('../openUrl');
 
 const BLOCK_MODAL_COOLDOWN_MS = 3000;
@@ -211,7 +212,7 @@ function createProxyController({ context, vscodeApi, getAdvisories, audit, telem
                 scan_status: scanStatus || 'unscanned'
             };
             if (picked === 'Continue Install (At Your Own Risk)') {
-                audit?.record({ type: 'allowed', id, version, detail: 'unscanned · installed at own risk' });
+                audit?.record({ type: 'allowed', id, version, detail: ONE_TIME_ALLOW_DETAIL });
                 telemetry?.record('unscanned_install_decision', { ...baseProps, decision: 'continue', refused_install: false });
                 try { onChange?.(); } catch (_e) { /* ignore */ }
                 return 'continue';
@@ -237,7 +238,7 @@ function createProxyController({ context, vscodeApi, getAdvisories, audit, telem
         onUnscannedDecision: ({ id, version, decision }) => {
             if (!id) return;
             if (decision === 'continue') {
-                audit?.record({ type: 'allowed', id, version, detail: 'unscanned · installed at own risk' });
+                audit?.record({ type: 'allowed', id, version, detail: ONE_TIME_ALLOW_DETAIL });
             } else if (decision === 'scan') {
                 audit?.record({ type: 'blocked', id, version, detail: 'unscanned · opened pkgscan.dev' });
             } else {
