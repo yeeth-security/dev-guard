@@ -4,19 +4,19 @@ name: release
 #
 # Runs automatically on every push to main. If the version in package.json is
 # already tagged/released the run is a no-op, so the flow is:
-#   1. Bump "version" in package.json.
+#   1. Bump "version" in package.json and run "npm run sync-badge", which points
+#      the README's pkgscan.dev badge at that version. The scan workflow checks it.
 #   2. Merge to main.
-#   3. This workflow points the README's pkgscan.dev badge at that version,
-#      validates the JS, packages the VSIX, scans it with PKGSCAN, tags v<version>, publishes the
-#      release (notes + SHA256 checksum), then dispatches the publish workflow
-#      (Open VSX and Visual Studio Marketplace).
+#   3. This workflow packages the VSIX, scans it with PKGSCAN, tags v<version>,
+#      publishes the release (notes + SHA256 checksum), then dispatches the
+#      publish workflow (Open VSX and Visual Studio Marketplace).
 #
-# The badge rewrite has to happen here, in the run that creates the tag. The
-# publish workflow checks out the version tag and publishes that commit, so the
-# README the registries show is the one in the tagged tree. A separate workflow
-# triggered by the same push finishes after this one has already packaged and
-# tagged, which is how every release up to 0.1.3 shipped the previous version's
-# badge. If the push below fails, the run stops instead of tagging a stale pin.
+# Nothing here pushes to main, so the branch can be protected.
+#
+# Three jobs, so that code from npm never runs with more than it needs:
+#   package   runs the packaging tools, read-only and without secrets
+#   scan      holds the PKGSCAN key
+#   release   may write to the repository, and runs only GitHub's own tools
 #
 # Releases created with GITHUB_TOKEN do not trigger other workflows, which is
 # why the publish workflow is dispatched explicitly. Manual dispatch is still
@@ -36,16 +36,20 @@ on:
         default: true
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  release:
+  package:
+    name: Package
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      release: ${{ steps.check.outputs.release }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -60,8 +64,10 @@ jobs:
         id: version
         run: |
           VERSION=$(node -p "require('./package.json').version")
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
-            echo "package.json version '$VERSION' is not a semver version" >&2
+          # Bash matches the whole value. grep would accept it when one of its lines fits.
+          SEMVER='^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'
+          if ! [[ "$VERSION" =~ $SEMVER ]]; then
+            echo "The version in package.json is not a semver version" >&2
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -72,67 +78,28 @@ jobs:
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
-
-          # Manual runs always proceed; the next step fails loudly if the
-          # version was already released.
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "release=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "$TAG already exists; bump package.json first." >&2
+              exit 1
+            fi
             echo "release=false" >> "$GITHUB_OUTPUT"
             echo "::notice::$TAG already released; nothing to do. Bump package.json to release a new version."
           else
             echo "release=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Refuse to overwrite an existing tag or release
-        if: steps.check.outputs.release == 'true' && github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="${{ steps.version.outputs.tag }}"
-          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            echo "Tag $TAG already exists; bump package.json first." >&2
-            exit 1
-          fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; bump package.json first." >&2
-            exit 1
-          fi
-
-      - name: Point the README badge at this version
+      # The registries show the README of the tagged commit, so the badge has to
+      # name this version before the tag exists.
+      - name: Check the README badge
         if: steps.check.outputs.release == 'true'
-        id: badge
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          GH_TOKEN: ${{ github.token }}
         run: |
-          # The badge is version-pinned, so it has to name the version being
-          # released before the tag exists. The rewrite is committed so the
-          # tagged tree, which the publish workflow builds the registries from,
-          # carries it. [skip ci] keeps this run the only one that releases.
-          if node scripts/sync-badge.js --version "$VERSION" --check; then
-            echo "README.md already names v$VERSION"
-          elif [ "$GITHUB_REF_TYPE" != "branch" ]; then
-            echo "::error::README.md points at a different version and this run cannot rewrite it, because it is not running on a branch. Run 'npm run sync-badge', commit the result, and release again."
+          if ! node scripts/sync-badge.js --check; then
+            echo "::error::The README badge names another version. Run 'npm run sync-badge', commit the result, and release again."
             exit 1
-          else
-            node scripts/sync-badge.js --version "$VERSION"
-            git config user.name 'github-actions[bot]'
-            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            gh auth setup-git
-            git add README.md
-            git commit -m "docs: point pkgscan.dev badge at v$VERSION [skip ci]"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
-            node scripts/sync-badge.js --version "$VERSION" --check
-            echo "::notice::README.md badge bump committed; v$VERSION is tagged on that commit."
           fi
-
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Validate extension sources
         if: steps.check.outputs.release == 'true'
@@ -140,41 +107,65 @@ jobs:
 
       - name: Package VSIX and checksum
         if: steps.check.outputs.release == 'true'
-        id: package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VSIX="dev-guard-${{ steps.version.outputs.version }}.vsix"
+          npm ci --ignore-scripts --no-audit --no-fund --prefix .github/tools
+          mkdir dist
+          VSIX="dev-guard-$VERSION.vsix"
           # --allow-star-activation: activationEvents is "*", and vsce would
           # otherwise prompt in a way CI cannot answer.
-          npx --yes @vscode/vsce@3 package --out "$VSIX" --allow-star-activation
-          sha256sum "$VSIX" > "$VSIX.sha256"
-          echo "vsix=$VSIX" >> "$GITHUB_OUTPUT"
-          echo "sha256=$VSIX.sha256" >> "$GITHUB_OUTPUT"
-          cat "$VSIX.sha256"
+          .github/tools/node_modules/.bin/vsce package --out "dist/$VSIX" --allow-star-activation
+          cd dist
+          sha256sum "$VSIX" | tee "$VSIX.sha256"
 
-      # Nothing is tagged, released or published when the scan refuses the VSIX or
-      # cannot finish. See scan.yml for the key and the script.
-      - name: Scan with PKGSCAN
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: steps.check.outputs.release == 'true'
-        env:
-          PKGSCAN_API_KEY: ${{ secrets.PKGSCAN_API_KEY }}
-        run: node .github/pkgscan-scan.mjs "${{ steps.package.outputs.vsix }}"
+        with:
+          name: release-vsix
+          path: dist/
+          if-no-files-found: error
+
+  # Nothing is tagged, released or published when the scan refuses the VSIX or
+  # cannot finish.
+  scan:
+    name: Scan
+    needs: package
+    if: needs.package.outputs.release == 'true'
+    uses: ./.github/workflows/scan-vsix.yml
+    with:
+      artifact: release-vsix
+    secrets:
+      PKGSCAN_API_KEY: ${{ secrets.PKGSCAN_API_KEY }}
+
+  release:
+    name: Release
+    needs: [package, scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.package.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-vsix
+          path: dist
 
       - name: Create GitHub release
-        if: steps.check.outputs.release == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
-          args=(--title "$TAG" --generate-notes --target "${{ steps.badge.outputs.sha }}")
-          if [ "${{ inputs.prerelease }}" = "true" ]; then
+          args=(--title "$TAG" --generate-notes --target "$GITHUB_SHA")
+          if [ "$PRERELEASE" = "true" ]; then
             args+=(--prerelease)
           fi
-          gh release create "$TAG" "${args[@]}" \
-            "${{ steps.package.outputs.vsix }}" \
-            "${{ steps.package.outputs.sha256 }}"
+          gh release create "$TAG" "${args[@]}" dist/*
 
       - name: Trigger marketplace publish
-        if: steps.check.outputs.release == 'true' && (github.event_name == 'push' || inputs.publish)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run publish.yml --ref "${{ steps.version.outputs.tag }}"
+        if: github.event_name == 'push' || inputs.publish
+        run: gh workflow run publish.yml --ref "$TAG"

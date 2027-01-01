@@ -1,0 +1,9 @@
+{
+  "name": "dev-guard-release-tools",
+  "private": true,
+  "description": "The tools that package and publish the extension, with every dependency locked.",
+  "devDependencies": {
+    "@vscode/vsce": "4.1.0",
+    "ovsx": "1.3.0"
+  }
+}

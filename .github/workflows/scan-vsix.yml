@@ -1,0 +1,46 @@
+name: scan-vsix
+
+# Scans packaged extensions with PKGSCAN. Called by scan, release and publish.
+#
+# It has a job of its own because it holds the key: the packaging tools and
+# their dependencies never run next to it. The script is a copy of
+# https://www.pkgscan.dev/ci/pkgscan-scan.mjs, committed so that only code
+# from this repository runs here.
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        description: The uploaded artifact that holds the VSIX files
+        type: string
+        required: true
+    secrets:
+      PKGSCAN_API_KEY:
+        description: A PKGSCAN key with the CI/CD scope
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: PKGSCAN
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.artifact }}
+          path: vsix
+
+      - name: Scan
+        env:
+          PKGSCAN_API_KEY: ${{ secrets.PKGSCAN_API_KEY }}
+        run: node .github/pkgscan-scan.mjs vsix/*.vsix

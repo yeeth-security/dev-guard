@@ -2,9 +2,9 @@
  * Keeps the pkgscan.dev badge in README.md pointed at the version in package.json.
  *
  * pkgscan.dev only serves a badge for a version it has scanned, so the version
- * is part of the URL. The release workflow runs this before it tags a version,
- * so the tagged README and the VSIX carry the pin for the release they belong
- * to (see .github/workflows/release.yml). It is also safe to run by hand.
+ * is part of the URL. Run it with every version bump. Pull requests and the
+ * release workflow check it, so the tagged README and the VSIX carry the pin
+ * for the release they belong to (see .github/workflows/release.yml).
  *
  * @usage node scripts/sync-badge.js            # rewrite README.md in place
  *        node scripts/sync-badge.js --check    # exit 1 when README.md is stale
