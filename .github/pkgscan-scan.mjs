@@ -24,8 +24,12 @@ Options:
 
 Environment:
   PKGSCAN_API_KEY      an API key with the CI/CD scope
-  PKGSCAN_URL          default: https://www.pkgscan.dev
+  PKGSCAN_URL          default: https://ci.pkgscan.dev
 `;
+
+/** For build servers. The bot check of the site refuses them. */
+const CI_URL = "https://ci.pkgscan.dev";
+const SITE_URL = "https://www.pkgscan.dev";
 
 /** Larger files go straight to storage. The API accepts up to 32 MB. */
 const DIRECT_UPLOAD_BYTES = 16 * 1024 * 1024;
@@ -72,7 +76,7 @@ export function exitCodeFor(verdict, { failOn, allowPartial }) {
 }
 
 function baseUrl() {
-  const url = new URL(process.env.PKGSCAN_URL || "https://www.pkgscan.dev");
+  const url = new URL(process.env.PKGSCAN_URL || CI_URL);
   const local = ["localhost", "127.0.0.1"].includes(url.hostname);
   if (url.protocol !== "https:" && !local) throw new CheckError("PKGSCAN_URL must start with https://");
   return url.origin;
@@ -86,8 +90,11 @@ async function request(url, init = {}, { timeoutMs = 60_000, accept = [] } = {})
     try {
       res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
       if (res.ok || accept.includes(res.status)) return res;
-      const body = await res.json().catch(() => ({}));
-      problem = `${body.message || body.error || res.statusText} (HTTP ${res.status})`;
+      const body = await res.json().catch(() => null);
+      // PKGSCAN always answers with JSON. Anything else came from a proxy or firewall.
+      problem = body
+        ? `${body.message || body.error || res.statusText} (HTTP ${res.status})`
+        : `Something between this build and ${new URL(url).host} refused the request (HTTP ${res.status})`;
       if (res.status !== 429 && res.status < 500) throw new CheckError(problem);
     } catch (e) {
       if (e instanceof CheckError) throw e;
@@ -193,7 +200,7 @@ async function check(base, key, path, options) {
     verdict: result.verdict ?? "unknown",
     exitCode: exitCodeFor(result.verdict, options),
     reasons: reasonsIn(result),
-    report: `${base}/file/${digest}`,
+    report: `${base === CI_URL ? SITE_URL : base}/file/${digest}`,
     private: !reused,
   };
 }

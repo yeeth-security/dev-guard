@@ -4,7 +4,7 @@ name: scan-vsix
 #
 # It has a job of its own because it holds the key: the packaging tools and
 # their dependencies never run next to it. The script is a copy of
-# https://www.pkgscan.dev/ci/pkgscan-scan.mjs, committed so that only code
+# https://ci.pkgscan.dev/ci/pkgscan-scan.mjs, committed so that only code
 # from this repository runs here.
 on:
   workflow_call:
