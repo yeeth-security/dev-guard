@@ -12,8 +12,8 @@ name: publish
 #   environment        publish
 #
 # Visual Studio Marketplace publishes as yeeth.pkgscan. The name and the
-# display name dev-guard are already taken on that registry, so this job
-# rewrites both in package.json before vsce runs. Open VSX keeps dev-guard.
+# display name dev-guard are already taken on that registry, so the package
+# job rewrites both in package.json for that file. Open VSX keeps dev-guard.
 # One-time setup on the yeeth publisher
 # (https://marketplace.visualstudio.com/manage/publishers/yeeth -> Trusted Publishing):
 #   Policy name        Release workflow
@@ -32,8 +32,12 @@ name: publish
 # another publisher, still fails that job.
 #
 # A manual run can start from a branch, because that is where the current
-# workflow file lives. The job then checks out the version tag from
-# package.json and publishes that commit.
+# workflow file lives. It then packages the version tag that package.json
+# names, not the branch.
+#
+# Packaging, scanning and publishing are separate jobs. Only the publish jobs
+# can get a registry credential, and they upload the files that were scanned.
+# Every tool is locked in .github/tools/package-lock.json.
 on:
   workflow_dispatch:
   release:
@@ -41,25 +45,21 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: publish
   cancel-in-progress: false
 
 jobs:
-  open-vsx:
-    name: Publish to Open VSX
+  package:
+    name: Package
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    # Must match the environment in the trusted publisher registration.
-    environment: publish
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-          # Tags and history are required when a manual run starts from a
-          # branch and the next step checks out the released version tag.
+          # The released version tag is packaged from a checkout of its own.
           fetch-depth: 0
           fetch-tags: true
 
@@ -67,91 +67,112 @@ jobs:
         with:
           node-version: 22
 
-      # GitHub runs this workflow file from the branch selected in the UI.
-      # Publish the tagged release that package.json names, not the branch tip.
       - name: Check out the released version tag
-        if: github.event_name == 'workflow_dispatch' && github.ref_type != 'tag'
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          TAG="v$VERSION"
-          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            echo "No tag $TAG for package.json version $VERSION. Run the release workflow before publishing." >&2
-            exit 1
-          fi
-          git checkout --detach "$TAG"
-          echo "Checked out $TAG ($(git rev-parse --short HEAD)) from $GITHUB_REF"
-
-      - name: Verify version matches release tag
-        if: github.event_name == 'release'
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           VERSION=$(node -p "require('./package.json').version")
-          if [ "v$VERSION" != "$RELEASE_TAG" ] && [ "$VERSION" != "$RELEASE_TAG" ]; then
-            echo "package.json version $VERSION does not match release tag $RELEASE_TAG" >&2
+          TAG="${RELEASE_TAG:-v$VERSION}"
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "No tag $TAG. Run the release workflow before publishing." >&2
             exit 1
           fi
+          git worktree add --detach "$RUNNER_TEMP/extension" "refs/tags/$TAG"
+          VERSION=$(node -p "require(process.env.RUNNER_TEMP + '/extension/package.json').version")
+          if [ "v$VERSION" != "$TAG" ] && [ "$VERSION" != "$TAG" ]; then
+            echo "package.json version $VERSION does not match tag $TAG" >&2
+            exit 1
+          fi
+          echo "Packaging $TAG"
+
+      - name: Package for both registries
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund --prefix .github/tools
+          VSCE="$PWD/.github/tools/node_modules/.bin/vsce"
+          mkdir dist
+          DIST="$PWD/dist"
+          cd "$RUNNER_TEMP/extension"
+          # --allow-star-activation: activationEvents is "*", which lets Dev-Guard
+          # start in Restricted Mode. vsce would otherwise ask, and CI cannot answer.
+          "$VSCE" package --out "$DIST/open-vsx.vsix" --allow-star-activation
+          # Marketplace names and display names are unique across publishers.
+          # Both dev-guard values are taken, so that file is named pkgscan.
+          # The change is not committed.
+          node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json','utf8')); p.name='pkgscan'; p.displayName='pkgscan'; fs.writeFileSync('package.json', JSON.stringify(p, null, 4)+'\n');"
+          "$VSCE" package --out "$DIST/marketplace.vsix" --allow-star-activation
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: publish-vsix
+          path: dist/
+          if-no-files-found: error
+
+  scan:
+    name: Scan
+    needs: package
+    uses: ./.github/workflows/scan-vsix.yml
+    with:
+      artifact: publish-vsix
+    secrets:
+      PKGSCAN_API_KEY: ${{ secrets.PKGSCAN_API_KEY }}
+
+  open-vsx:
+    name: Publish to Open VSX
+    needs: scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Must match the environment in the trusted publisher registration.
+    environment: publish
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: publish-vsix
+          path: dist
+
+      - name: Install the locked tools
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix .github/tools
 
       - name: Publish to Open VSX
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          echo "Publishing dev-guard $VERSION to Open VSX via trusted publishing"
-          npx --yes ovsx@1.3.0 publish --trusted-publishing --skip-duplicate
+        run: .github/tools/node_modules/.bin/ovsx publish dist/open-vsx.vsix --trusted-publishing --skip-duplicate
 
   marketplace:
     name: Publish to Visual Studio Marketplace
+    needs: scan
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Must match the environment in the trusted publisher registration.
     environment: publish
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-          # Tags and history are required when a manual run starts from a
-          # branch and the next step checks out the released version tag.
-          fetch-depth: 0
-          fetch-tags: true
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
 
-      # GitHub runs this workflow file from the branch selected in the UI.
-      # Publish the tagged release that package.json names, not the branch tip.
-      - name: Check out the released version tag
-        if: github.event_name == 'workflow_dispatch' && github.ref_type != 'tag'
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          TAG="v$VERSION"
-          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            echo "No tag $TAG for package.json version $VERSION. Run the release workflow before publishing." >&2
-            exit 1
-          fi
-          git checkout --detach "$TAG"
-          echo "Checked out $TAG ($(git rev-parse --short HEAD)) from $GITHUB_REF"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: publish-vsix
+          path: dist
 
-      - name: Verify version matches release tag
-        if: github.event_name == 'release'
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          if [ "v$VERSION" != "$RELEASE_TAG" ] && [ "$VERSION" != "$RELEASE_TAG" ]; then
-            echo "package.json version $VERSION does not match release tag $RELEASE_TAG" >&2
-            exit 1
-          fi
+      - name: Install the locked tools
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix .github/tools
 
-      # vsce 4.1.0 is the release that publishes with --oidc. It asks for
-      # confirmation when activationEvents is "*", and CI cannot answer, so
-      # --allow-star-activation is required. The star event lets Dev-Guard
-      # start in Restricted Mode.
+      # vsce 4.1.0 is the release that publishes with --oidc.
       - name: Publish to Visual Studio Marketplace
-        run: |
-          # Marketplace names and display names are unique across publishers.
-          # Both dev-guard values are taken, so this publish uses pkgscan.
-          # The file is not committed.
-          node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json','utf8')); p.name='pkgscan'; p.displayName='pkgscan'; fs.writeFileSync('package.json', JSON.stringify(p, null, 4)+'\n');"
-          VERSION=$(node -p "require('./package.json').version")
-          echo "Publishing yeeth.pkgscan $VERSION to the Visual Studio Marketplace via trusted publishing"
-          npx --yes @vscode/vsce@4.1.0 publish --oidc --allow-star-activation --skip-duplicate
+        run: .github/tools/node_modules/.bin/vsce publish --oidc --packagePath dist/marketplace.vsix --skip-duplicate

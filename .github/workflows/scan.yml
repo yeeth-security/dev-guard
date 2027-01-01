@@ -1,0 +1,58 @@
+name: scan
+
+# Packages the extension of every pull request and scans the VSIX with PKGSCAN.
+# Releases and publishing scan their own files in the same way.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scan-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Package the VSIX
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+
+      # The release stops on a stale badge. Say so while it is easy to fix.
+      - name: Check the README badge
+        run: |
+          if ! node scripts/sync-badge.js --check; then
+            echo "::error::The README badge names another version than package.json. Run 'npm run sync-badge' and commit the result."
+            exit 1
+          fi
+
+      - name: Package
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund --prefix .github/tools
+          .github/tools/node_modules/.bin/vsce package --out dev-guard.vsix --allow-star-activation
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pull-request-vsix
+          path: dev-guard.vsix
+          if-no-files-found: error
+          retention-days: 7
+
+  scan:
+    name: Scan the VSIX
+    needs: package
+    # GitHub gives no secrets to forks and Dependabot. The release still scans.
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    uses: ./.github/workflows/scan-vsix.yml
+    with:
+      artifact: pull-request-vsix
+    secrets:
+      PKGSCAN_API_KEY: ${{ secrets.PKGSCAN_API_KEY }}
