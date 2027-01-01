@@ -1,0 +1,41 @@
+name: scan
+
+# Packages the extension of every pull request and scans the VSIX with PKGSCAN.
+# The release workflow scans the VSIX it is about to release in the same way.
+#
+# Needs the repository secret PKGSCAN_API_KEY, a PKGSCAN key with the CI/CD scope.
+# .github/pkgscan-scan.mjs is a copy of https://www.pkgscan.dev/ci/pkgscan-scan.mjs.
+# It is committed, so a release never runs code that was not reviewed here.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scan-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: Scan the VSIX
+    # GitHub gives no secrets to forks and Dependabot. The release still scans.
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+
+      - name: Package VSIX
+        run: npx --yes @vscode/vsce@3 package --out dev-guard.vsix --allow-star-activation
+
+      - name: Scan with PKGSCAN
+        env:
+          PKGSCAN_API_KEY: ${{ secrets.PKGSCAN_API_KEY }}
+        run: node .github/pkgscan-scan.mjs dev-guard.vsix

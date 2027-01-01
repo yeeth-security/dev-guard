@@ -7,7 +7,7 @@ name: release
 #   1. Bump "version" in package.json.
 #   2. Merge to main.
 #   3. This workflow points the README's pkgscan.dev badge at that version,
-#      validates the JS, packages the VSIX, tags v<version>, publishes the
+#      validates the JS, packages the VSIX, scans it with PKGSCAN, tags v<version>, publishes the
 #      release (notes + SHA256 checksum), then dispatches the publish workflow
 #      (Open VSX and Visual Studio Marketplace).
 #
@@ -150,6 +150,14 @@ jobs:
           echo "vsix=$VSIX" >> "$GITHUB_OUTPUT"
           echo "sha256=$VSIX.sha256" >> "$GITHUB_OUTPUT"
           cat "$VSIX.sha256"
+
+      # Nothing is tagged, released or published when the scan refuses the VSIX or
+      # cannot finish. See scan.yml for the key and the script.
+      - name: Scan with PKGSCAN
+        if: steps.check.outputs.release == 'true'
+        env:
+          PKGSCAN_API_KEY: ${{ secrets.PKGSCAN_API_KEY }}
+        run: node .github/pkgscan-scan.mjs "${{ steps.package.outputs.vsix }}"
 
       - name: Create GitHub release
         if: steps.check.outputs.release == 'true'
