@@ -190,6 +190,15 @@ test('renderPane custom marketplace shows the URL box and a host-mapping hint', 
     assert.ok(pending.includes('Enter your gallery URL to apply'));
 });
 
+test('renderPane gives the text input a keyboard focus ring after the :focus reset', () => {
+    const base = { runs: [], removed: [], audit: [], allowlist: [], inventory: null, nonce: 'n' };
+    const html = renderPane({ ...base, status: { marketplaceMode: 'custom', marketplaceUrl: '', registry: null } });
+    const resetAt = html.indexOf('.input:focus { outline: none;');
+    const ringAt = html.indexOf('.input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }');
+    assert.ok(resetAt !== -1, 'pointer focus reset is present');
+    assert.ok(ringAt > resetAt, 'keyboard focus-visible ring overrides the reset');
+});
+
 test('one-time unscanned install is labeled Allowed once', () => {
     const parts = renderParts({
         status: {},

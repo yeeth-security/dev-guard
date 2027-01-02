@@ -88,6 +88,7 @@ const PANE_CSS = `
   .input::placeholder { color: var(--muted); }
   .select:hover, .input:hover { border-color: var(--green); }
   .input:focus { outline: none; border-color: var(--green); }
+  .input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   .is-hidden { display: none; }
   .field__row { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .field__row .field__label { margin-bottom: 0; }
